@@ -18,6 +18,9 @@ S3_BUCKET = "prism-bucket-10"
 
 def _get_credentials():
     """Resolve AWS credentials from env."""
+    from services.test_mode import local_storage
+    if local_storage():
+        return "local", "local", S3_REGION
     access_key = os.getenv("AWS_ACCESS_KEY_ID") or os.getenv("YOUR_ACCESS_KEY_ID")
     secret_key = os.getenv("AWS_SECRET_ACCESS_KEY") or os.getenv("YOUR_SECRET_ACCESS_KEY")
     region = os.getenv("AWS_REGION") or os.getenv("S3_REGION") or S3_REGION
@@ -31,6 +34,9 @@ def get_bucket_name() -> str:
 
 def _get_s3_client():
     """Create boto3 S3 client with explicit ap-south-2 regional endpoint (required for presigned URLs)."""
+    from services.test_mode import local_storage, FakeS3Client
+    if local_storage():
+        return FakeS3Client()
     access_key, secret_key, _ = _get_credentials()
     if not access_key or not secret_key:
         raise ValueError("AWS credentials not set: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY")

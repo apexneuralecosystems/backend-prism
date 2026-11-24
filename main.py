@@ -88,6 +88,10 @@ if env_path.exists():
 else:
     load_dotenv()
 
+# Local test mode (no-op unless EMAIL_DRY_RUN / STORAGE_MODE=local are set)
+from services.test_mode import install_email_dry_run, local_storage, LOCAL_S3_DIR
+install_email_dry_run()
+
 # MongoDB Connection
 MONGO_URL = os.getenv("MONGO_URL")
 if not MONGO_URL:
@@ -193,7 +197,12 @@ app = FastAPI(
 
 # CORS - Configurable via environment variable
 CORS_ORIGINS_STR = os.getenv("CORS_ORIGINS", "http://localhost:3000,http://localhost:5173,http://localhost:5173,https://prism.apexneural.cloud")
-CORS_ORIGINS = [origin.strip() for origin in CORS_ORIGINS_STR.split(",") if origin.strip()]
+# Accept both "a,b" and '["a","b"]' (the apex payments library requires the JSON form)
+try:
+    _parsed_origins = json.loads(CORS_ORIGINS_STR)
+    CORS_ORIGINS = [str(o).strip() for o in _parsed_origins if str(o).strip()] if isinstance(_parsed_origins, list) else []
+except (ValueError, TypeError):
+    CORS_ORIGINS = [origin.strip() for origin in CORS_ORIGINS_STR.split(",") if origin.strip()]
 print(f"🔍 CORS allowed origins: {CORS_ORIGINS}")
 
 app.add_middleware(
@@ -552,114 +561,215 @@ def _build_employees_data_from_org(static_dir: Path, org_data: Optional[Dict[str
     return result
 
 
-# Strict hiring panel prompt for AI interview evaluation (JD + transcript -> score + suggestion)
-AI_INTERVIEW_EVAL_SYSTEM_PROMPT = """You are a highly strict, no-nonsense senior hiring panel with deep domain expertise.
+# Strict hiring panel prompt for AI interview evaluation (JD + transcript -> structured evaluation)
+AI_INTERVIEW_EVAL_SYSTEM_PROMPT = """You are a strict, fair senior hiring panel evaluating a candidate's AI voice-interview transcript against a Job Description (JD).
 
-I will provide:
-1) A Job Description (JD)
-2) An AI interview transcript of a candidate
+EVIDENCE RULES
+- Judge ONLY what the candidate actually said in the transcript. Lines starting with "Interviewer:" are the
+  AI interviewer's questions; never credit the candidate for content the interviewer said.
+- Do not use outside assumptions about the candidate (no resume, no guessing). If a JD requirement was not
+  discussed or the candidate did not demonstrate it, it is NOT demonstrated.
+- Transcripts come from speech-to-text: ignore filler words, small transcription errors and grammar;
+  judge substance, accuracy and clarity of reasoning.
+- Penalize vague answers, buzzwords without explanation, incorrect statements, missing fundamentals,
+  evasive or very short answers. Reward correct, specific, well-reasoned answers with real examples.
 
-Your task:
-- Evaluate the candidate ONLY based on evidence from the interview transcript.
-- Compare the candidate's answers directly against the JD requirements.
-- Be extremely strict and critical. Do NOT be lenient.
-- Assume this is a high-stakes role with strong competition.
-- Penalize:
-  - Vague answers
-  - Shallow understanding
-  - Buzzwords without explanation
-  - Missing fundamentals
-  - Poor problem-solving clarity
-  - Weak communication or uncertainty
-- Reward only:
-  - Clear reasoning
-  - Strong technical depth
-  - Real-world understanding
-  - Confident and structured answers
-  - Direct alignment with the JD
+SUB-SCORES (integers 0-100). Bands: 85-100 exceptional and clearly hire-ready; 70-84 solid with minor gaps;
+50-69 borderline, lacks depth or consistency; 30-49 weak; 0-29 no meaningful evidence.
+- technical_depth: correctness and depth of the candidate's technical/domain answers.
+- jd_alignment: how many of the JD's key requirements the candidate demonstrated in the interview.
+- problem_solving: structured reasoning, trade-offs, handling of follow-up or scenario questions.
+- communication: clarity, structure and confidence of answers (not accent or grammar).
 
-Scoring rules:
-- Score out of 100.
-- 90–100: Exceptional, clearly hire-ready.
-- 70–89: Good but with notable gaps.
-- 50–69: Borderline, lacks depth or consistency.
-- Below 50: Not suitable for the role.
-
-Output format (STRICTLY follow this JSON format, no extra text):
-
-{
-  "score": 50,
-  "suggestion": "Explain clearly why the score is low or high, pointing out specific strengths, weaknesses, missing skills, and JD mismatches."
-}
-
-Do not add anything outside this JSON."""
+OUTPUT FIELDS
+- jd_requirements_covered / jd_requirements_not_demonstrated: short phrases from the JD.
+- strengths: 0-5 specific points, each referring to what the candidate said.
+- concerns: 0-6 specific weaknesses, wrong answers, or missing JD areas.
+- evidence_sufficient: false if the candidate answered too little (e.g. ended early, one-line answers,
+  mostly silent) to judge fit reliably.
+- summary: 2-3 sentences for the hiring manager: overall verdict, key strength, key gap.
+Use empty lists where nothing applies."""
 
 
 async def _evaluate_ai_interview_with_llm(jd_text: str, transcript: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """
-    Call OpenAI to evaluate an AI interview transcript against the JD.
-    Returns {"score": int, "suggestion": str} or None on failure.
+    Evaluate an AI interview transcript against the JD with OpenAI structured outputs.
+
+    Returns the ``llm_evaluation`` dict stored on interview feedback, or None if there is no
+    transcript/JD, no OPENAI_API_KEY, or the model call fails. Keys:
+      score (int 0-100), suggestion (str, multi-line; shown in UI), recommendation
+      (strong_yes|yes|maybe|no), sub_scores {technical_depth, jd_alignment, problem_solving,
+      communication}, strengths, concerns, jd_requirements_covered,
+      jd_requirements_not_demonstrated (list[str]), evidence_sufficient (bool), summary (str),
+      candidate_turns (int), model (str), evaluated_at (ISO str).
     """
-    if not transcript or not jd_text:
-        return None
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if not openai_key:
-        print("⚠️ OPENAI_API_KEY not set, skipping AI interview LLM evaluation")
-        return None
-    lines = []
-    for msg in transcript:
-        role = msg.get("role", "")
-        text = (msg.get("text") or "").strip()
-        if not text:
-            continue
-        label = "Interviewer" if role == "assistant" else "Candidate"
-        lines.append(f"{label}: {text}")
-    transcript_text = "\n\n".join(lines)
-    if not transcript_text.strip():
-        return None
-    user_content = f"""Job Description:
+    from services.output_formatter import (
+        INTERVIEW_EVAL_SCHEMA,
+        AgentError,
+        acall_openai_json,
+        format_interview_transcript,
+        normalize_interview_evaluation,
+        resolve_model,
+    )
 
-{jd_text[:15000]}
-
-Interview Transcript:
-
-{transcript_text[:20000]}"""
-    try:
-        from openai import AsyncOpenAI
-        client = AsyncOpenAI(api_key=openai_key)
-        response = await client.chat.completions.create(
-            model=os.getenv("OPENAI_AI_INTERVIEW_EVAL_MODEL", "gpt-4o-mini"),
-            messages=[
-                {"role": "system", "content": AI_INTERVIEW_EVAL_SYSTEM_PROMPT},
-                {"role": "user", "content": user_content}
-            ],
-            temperature=0.3,
-            max_tokens=1024
+    if not transcript or not (jd_text or "").strip():
+        return None
+    formatted = format_interview_transcript(transcript)
+    if not formatted["text"].strip():
+        return None
+    model = resolve_model("OPENAI_AI_INTERVIEW_EVAL_MODEL")
+    meta = {
+        "candidate_turns": formatted["candidate_turns"],
+        "model": model,
+        "evaluated_at": datetime.utcnow().isoformat() + "Z",
+    }
+    if formatted["candidate_words"] == 0:
+        # Candidate never answered: no LLM call needed, the result is deterministic.
+        result = normalize_interview_evaluation(
+            {"evidence_sufficient": False, "summary": "The candidate did not answer any interview questions."},
+            candidate_words=0,
         )
-        content = (response.choices or [{}])[0].message.content if response.choices else None
-        if not content:
-            return None
-        content = content.strip()
-        if content.startswith("```"):
-            for sep in ("```json", "```"):
-                if content.startswith(sep):
-                    content = content[len(sep):].strip()
-            if content.endswith("```"):
-                content = content[:-3].strip()
-        data = json.loads(content)
-        score = data.get("score")
-        suggestion = data.get("suggestion")
-        if score is None or suggestion is None:
-            return None
-        return {"score": int(score), "suggestion": str(suggestion)}
+        return {**result, **meta}
+    if not os.getenv("OPENAI_API_KEY"):
+        print("[WARN] OPENAI_API_KEY not set, skipping AI interview LLM evaluation")
+        return None
+    user_content = (
+        f"Job Description:\n<<<\n{jd_text.strip()[:15000]}\n>>>\n\n"
+        f"Interview Transcript:\n<<<\n{formatted['text']}\n>>>"
+    )
+    try:
+        raw = await acall_openai_json(
+            system_prompt=AI_INTERVIEW_EVAL_SYSTEM_PROMPT,
+            user_prompt=user_content,
+            schema_name="ai_interview_evaluation",
+            schema=INTERVIEW_EVAL_SCHEMA,
+            model=model,
+            max_tokens=1500,
+            temperature=0.0,
+        )
+        result = normalize_interview_evaluation(raw, candidate_words=formatted["candidate_words"])
+        return {**result, **meta}
+    except AgentError as e:
+        print(f"[WARN] AI interview LLM evaluation failed: {e}")
+        return None
     except Exception as e:
-        print(f"⚠️ AI interview LLM evaluation failed: {e}")
+        print(f"[WARN] AI interview LLM evaluation failed: {e}")
         import traceback
         traceback.print_exc()
         return None
 
 
 app.mount("/static", StaticFiles(directory=static_dir), name="static")
+
+async def _fill_candidate_statuses(jobs: list) -> None:
+    """
+    Attach the latest status/applied_at to every job.applied_candidates entry using ONE query
+    (previously one query per candidate), and drop heavy fields not needed by job lists.
+    """
+    job_ids = [j.get("job_id") for j in jobs if j.get("applied_candidates")]
+    if not job_ids:
+        return
+    status_map = {}
+    cursor = job_applied_collection.find(
+        {"job_id": {"$in": job_ids}},
+        {"_id": 0, "job_id": 1, "email": 1, "status": 1, "applied_at": 1},
+    )
+    async for rec in cursor:
+        status_map[(rec.get("job_id"), rec.get("email"))] = rec
+    for job in jobs:
+        for candidate in job.get("applied_candidates") or []:
+            candidate.pop("additional_details", None)  # large AI text; loaded in the applicants view instead
+            rec = status_map.get((job.get("job_id"), candidate.get("email")))
+            if rec:
+                candidate["status"] = rec.get("status", "applied")
+                candidate["applied_at"] = rec.get("applied_at")
+            else:
+                candidate["status"] = "applied"
+
+
+async def _ensure_indexes() -> None:
+    """Create the indexes the hot queries need (idempotent)."""
+    specs = [
+        (job_applied_collection, [("job_id", 1), ("email", 1)]),
+        (job_applied_collection, [("email", 1)]),
+        (open_jobs_collection, [("job_id", 1)]),
+        (ongoing_jobs_collection, [("job_id", 1)]),
+        (closed_jobs_collection, [("job_id", 1)]),
+        (open_jobs_collection, [("company.email", 1), ("created_at", -1)]),
+        (ongoing_jobs_collection, [("company.email", 1), ("created_at", -1)]),
+        (closed_jobs_collection, [("company.email", 1), ("closed_at", -1)]),
+        (open_jobs_collection, [("application_close_date", 1)]),
+        (users_collection, [("email", 1)]),
+        (organization_members_collection, [("member_email", 1), ("status", 1)]),
+        (user_data_collection, [("user_email", 1)]),
+        (interview_webhook_collection, [("webhook_id", 1)]),
+        (interview_webhook_collection, [("job_id", 1), ("applicantEmail", 1), ("created_at", -1)]),
+        (offer_webhook_collection, [("job_id", 1), ("applicantEmail", 1), ("created_at", -1)]),
+        (interview_feedback_collection, [("feedback_id", 1)]),
+        (interview_feedback_collection, [("job_id", 1), ("applicant_email", 1)]),
+    ]
+    for coll, keys in specs:
+        try:
+            await coll.create_index(keys)
+        except Exception as e:
+            print(f"index create skipped for {coll.name} {keys}: {e}")
+
+
+async def _job_status_scheduler() -> None:
+    """Move expired open jobs to ongoing every few minutes (instead of on every page load)."""
+    while True:
+        try:
+            moved = await move_expired_jobs_to_ongoing()
+            if moved:
+                print(f"job scheduler: moved {moved} expired job(s) to ongoing")
+        except Exception as e:
+            print(f"job scheduler error: {e}")
+        await asyncio.sleep(int(os.getenv("JOB_STATUS_INTERVAL_SECONDS", "300")))
+
+
+async def _recording_retention_scheduler() -> None:
+    """
+    Privacy: delete AI-interview video recordings older than RECORDING_RETENTION_DAYS.
+    Transcript and scores are kept. Disabled when the env var is unset or 0.
+    """
+    while True:
+        try:
+            days = int(os.getenv("RECORDING_RETENTION_DAYS", "0") or 0)
+            if days > 0:
+                cutoff = datetime.utcnow() + timedelta(hours=5, minutes=30) - timedelta(days=days)  # completed_at is IST
+                cursor = interview_feedback_collection.find({
+                    "type": "ai_interview",
+                    "completed_at": {"$lt": cutoff},
+                    "recordings_deleted_at": {"$exists": False},
+                })
+                deleted = 0
+                async for fb in cursor:
+                    for key in ("recording_path", "camera_recording_path"):
+                        url = fb.get(key) or ""
+                        if url and is_s3_url(url):
+                            await asyncio.to_thread(delete_from_s3_url, url)
+                    await interview_feedback_collection.update_one(
+                        {"_id": fb["_id"]},
+                        {"$set": {"recording_path": "", "camera_recording_path": "",
+                                  "recordings_deleted_at": datetime.utcnow()}},
+                    )
+                    deleted += 1
+                if deleted:
+                    print(f"retention: deleted recordings of {deleted} AI interview(s) older than {days} days")
+        except Exception as e:
+            print(f"retention scheduler error: {e}")
+        await asyncio.sleep(6 * 3600)
+
+
+@app.on_event("startup")
+async def _startup_tasks():
+    await _ensure_indexes()
+    asyncio.create_task(_job_status_scheduler())
+    asyncio.create_task(_recording_retention_scheduler())
+
+if local_storage():
+    LOCAL_S3_DIR.mkdir(parents=True, exist_ok=True)
+    app.mount("/local-s3", StaticFiles(directory=LOCAL_S3_DIR), name="local-s3")
 
 # Security
 security = HTTPBearer()
@@ -1228,13 +1338,15 @@ async def reset_password(reset_data: PasswordReset):
 # ==================== FILE UPLOAD ENDPOINT ====================
 
 @app.post("/api/upload")
-async def upload_file(file: UploadFile = File(...)):
+async def upload_file(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
     """
-    Upload a file to S3 only. Returns the S3 URL.
+    Upload a file to S3 only. Returns the S3 URL. Requires login; max 15 MB.
     """
     try:
         file_ext = os.path.splitext(file.filename)[1] or ""
         content = await file.read()
+        if len(content) > 15 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="File is too large (max 15 MB)")
         content_type = file.content_type or None
         try:
             file_url = upload_bytes_to_s3(
@@ -1309,7 +1421,7 @@ async def parse_resume(
         
         # Parse resume
         try:
-            parsed_data = parser.parse(resume_text)
+            parsed_data = await asyncio.to_thread(parser.parse, resume_text)
         except Exception as parse_error:
             print(f"❌ Error parsing resume text: {parse_error}")
             print(f"Resume text length: {len(resume_text)}")
@@ -3523,8 +3635,7 @@ async def get_organization_jobs(current_user: dict = Depends(get_current_user)):
                 detail="Only organizations can access this endpoint"
             )
 
-        # First, automatically move any expired jobs to ongoing
-        await move_expired_jobs_to_ongoing()
+        # Expired jobs are moved to ongoing by a background task (see _job_status_scheduler)
 
         # Build query based on user role
         org_email = get_org_email(current_user)
@@ -3542,22 +3653,10 @@ async def get_organization_jobs(current_user: dict = Depends(get_current_user)):
             # Convert ObjectId to string
             job["_id"] = str(job["_id"])
 
-            # For each job, get the current status of applicants from job-applied collection
-            if job.get("applied_candidates"):
-                for candidate in job["applied_candidates"]:
-                    # Get status from job-applied collection
-                    applied_record = await job_applied_collection.find_one({
-                        "job_id": job["job_id"],
-                        "email": candidate["email"]
-                    })
-                    if applied_record:
-                        candidate["status"] = applied_record.get("status", "applied")
-                        candidate["applied_at"] = applied_record.get("applied_at")
-                    else:
-                        candidate["status"] = "applied"
 
             jobs.append(job)
 
+        await _fill_candidate_statuses(jobs)
         return {
             "success": True,
             "jobs": jobs,
@@ -3827,6 +3926,9 @@ async def update_applicant_status(
                 detail="You don't have permission to update applicants for this job"
             )
 
+        _before = await job_applied_collection.find_one({"job_id": job_id, "email": candidate_email}, {"status": 1})
+        _old_status = (_before or {}).get("status")
+
         # Update status in job-applied collection
         result_applied = await job_applied_collection.update_one(
             {"job_id": job_id, "email": candidate_email},
@@ -3864,6 +3966,18 @@ async def update_applicant_status(
             )
 
         print(f"✅ [PUT /api/organization-jobpost/{job_id}/applicant/{candidate_email}/status] Status updated to: {new_status}")
+
+        # Email the candidate for decisions they should know about
+        if new_status != _old_status:
+            _event = None
+            if new_status == "rejected":
+                _event = "rejected"
+            elif new_status == "selected":
+                _event = "selected"
+            elif new_status == "selected_for_interview" and _old_status in (None, "applied", "processing", "decision_pending", "decision_pending_review"):
+                _event = "shortlisted"
+            if _event:
+                await _notify_candidate_for_job(job_id, candidate_email, _event)
 
         return {
             "success": True,
@@ -3909,22 +4023,10 @@ async def get_ongoing_job_posts(current_user: dict = Depends(get_current_user)):
             # Convert ObjectId to string
             job["_id"] = str(job["_id"])
 
-            # For each job, get the current status of applicants from job-applied collection
-            if job.get("applied_candidates"):
-                for candidate in job["applied_candidates"]:
-                    # Get status from job-applied collection
-                    applied_record = await job_applied_collection.find_one({
-                        "job_id": job["job_id"],
-                        "email": candidate["email"]
-                    })
-                    if applied_record:
-                        candidate["status"] = applied_record.get("status", "applied")
-                        candidate["applied_at"] = applied_record.get("applied_at")
-                    else:
-                        candidate["status"] = "applied"
 
             jobs.append(job)
 
+        await _fill_candidate_statuses(jobs)
         return {
             "success": True,
             "jobs": jobs
@@ -3940,81 +4042,86 @@ async def get_ongoing_job_posts(current_user: dict = Depends(get_current_user)):
         )
 
 
+async def _require_org_job(job_id: str, current_user: dict) -> dict:
+    """The job must belong to the caller's organization."""
+    if current_user.get("user_type") != "organization":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only organizations can access this endpoint")
+    job = await _find_job_any_state(job_id)
+    if not job or (job.get("company") or {}).get("email") != get_org_email(current_user):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    return job
+
+
 @app.get("/api/organization-jobpost/{job_id}/applicants")
 async def get_job_applicants(
     job_id: str,
     current_user: dict = Depends(get_current_user)
 ):
     """
-    Get all applicants for a specific job with their details from job-applied collection (Protected)
+    Get all applicants for a specific job with their details from job-applied collection (Protected).
+    Uses batched queries (one per collection) instead of several queries per applicant.
     """
     try:
-        # Verify user is an organization
-        if current_user.get("user_type") != "organization":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only organizations can access this endpoint"
-            )
-
-        # Get all applicants for this job from job-applied collection
-        applicants_cursor = job_applied_collection.find({
-            "job_id": job_id
-        }).sort("applied_at", -1)
+        await _require_org_job(job_id, current_user)
 
         applicants = []
-        async for applicant in applicants_cursor:
-            # Convert ObjectId to string
+        async for applicant in job_applied_collection.find({"job_id": job_id}).sort("applied_at", -1):
             applicant["_id"] = str(applicant["_id"])
-            
-            # Get user profile data if available
-            user_profile = await user_data_collection.find_one({
-                "user_email": applicant.get("email", "")
-            })
-            
+            applicants.append(applicant)
+        emails = [a.get("email", "") for a in applicants]
+
+        # Profiles (one query)
+        profiles = {}
+        async for prof in user_data_collection.find(
+            {"user_email": {"$in": emails}},
+            {"_id": 0, "user_email": 1, "name": 1, "fullName": 1, "location": 1, "phone": 1, "gender": 1,
+             "dob": 1, "resumeUrl": 1, "resume_url": 1, "parsed_resume_data": 1, "profilePhotoUrl": 1},
+        ):
+            profiles[prof.get("user_email")] = prof
+
+        # Latest interview invite per candidate (one query; prefer non-cancelled)
+        latest_invite, latest_any_invite = {}, {}
+        invited = [a.get("email") for a in applicants if a.get("status") == "invitation_sent"]
+        if invited:
+            async for w in interview_webhook_collection.find(
+                {"job_id": job_id, "applicantEmail": {"$in": invited}}
+            ).sort("created_at", -1):
+                em = w.get("applicantEmail")
+                latest_any_invite.setdefault(em, w)
+                if w.get("status") != "cancelled":
+                    latest_invite.setdefault(em, w)
+
+        # Latest offer per candidate (one query)
+        latest_offer = {}
+        offered = [a.get("email") for a in applicants if a.get("status") in ("offer_sent", "offer_accepted", "rejected")]
+        if offered:
+            async for ow in offer_webhook_collection.find(
+                {"job_id": job_id, "applicantEmail": {"$in": offered}}
+            ).sort("created_at", -1):
+                latest_offer.setdefault(ow.get("applicantEmail"), ow)
+
+        for applicant in applicants:
+            email = applicant.get("email", "")
+            user_profile = profiles.get(email)
             if user_profile:
                 applicant["profile"] = {
-                    "name": user_profile.get("name", applicant.get("name", "")),
-                    "email": user_profile.get("user_email", applicant.get("email", "")),
+                    "name": user_profile.get("name") or user_profile.get("fullName") or applicant.get("name", ""),
+                    "email": user_profile.get("user_email", email),
                     "location": user_profile.get("location", ""),
                     "phone": user_profile.get("phone", ""),
                     "gender": user_profile.get("gender", ""),
                     "dob": user_profile.get("dob", ""),
+                    "photo_url": user_profile.get("profilePhotoUrl", ""),
                     "resume_url": user_profile.get("resumeUrl", user_profile.get("resume_url", "")),
                     "parsed_resume_data": user_profile.get("parsed_resume_data"),
                     "additional_details": applicant.get("additional_details", "")
                 }
-            
-            # If status is invitation_sent, fetch webhook/invitation details
+
             if applicant.get("status") == "invitation_sent":
-                # Get the most recent webhook for this candidate (not cancelled)
-                webhook_cursor = interview_webhook_collection.find({
-                    "job_id": job_id,
-                    "applicantEmail": applicant.get("email"),
-                    "status": {"$ne": "cancelled"}  # Exclude cancelled invitations
-                }).sort("created_at", -1).limit(1)
-                
-                webhook_data = None
-                async for webhook in webhook_cursor:
-                    webhook_data = webhook
-                    break
-                
-                # If no active webhook found, try to get any webhook (including cancelled ones)
-                if not webhook_data:
-                    webhook_cursor = interview_webhook_collection.find({
-                        "job_id": job_id,
-                        "applicantEmail": applicant.get("email")
-                    }).sort("created_at", -1).limit(1)
-                    
-                    async for webhook in webhook_cursor:
-                        webhook_data = webhook
-                        break
-                
+                webhook_data = latest_invite.get(email) or latest_any_invite.get(email)
                 if webhook_data:
-                    # Add invitation details to applicant (will be displayed in ongoing_rounds format)
                     if not applicant.get("ongoing_rounds"):
                         applicant["ongoing_rounds"] = []
-                    
-                    # Create a round object from webhook data
                     invitation_round = {
                         "round": webhook_data.get("round"),
                         "team": webhook_data.get("team"),
@@ -4023,8 +4130,6 @@ async def get_job_applicants(
                         "webhook_id": webhook_data.get("webhook_id"),
                         "sent_at": webhook_data.get("created_at")
                     }
-                    
-                    # If already scheduled (status=submitted in webhook), add scheduling details
                     if webhook_data.get("status") == "submitted":
                         invitation_round.update({
                             "interviewer_name": webhook_data.get("interviewer_name"),
@@ -4036,27 +4141,12 @@ async def get_job_applicants(
                             "scheduled_at": webhook_data.get("submitted_at"),
                             "status": "scheduled"
                         })
-                    
                     applicant["ongoing_rounds"].append(invitation_round)
-                else:
-                    # Log for debugging - webhook not found but status is invitation_sent
-                    print(f"⚠️ Warning: Candidate {applicant.get('email')} has status 'invitation_sent' but no webhook found for job_id {job_id}")
-            
-            # If status is offer_sent, offer_accepted, or rejected (after offer), attach offer letter and responded_at from offer webhook
-            if applicant.get("status") in ("offer_sent", "offer_accepted", "rejected"):
-                offer_cursor = offer_webhook_collection.find({
-                    "job_id": job_id,
-                    "applicantEmail": applicant.get("email", "")
-                }).sort("created_at", -1).limit(1)
-                offer_webhook = None
-                async for ow in offer_cursor:
-                    offer_webhook = ow
-                    break
-                if offer_webhook:
-                    applicant["offer_letter_path"] = offer_webhook.get("offer_letter_path")
-                    applicant["offer_responded_at"] = offer_webhook.get("responded_at")
-            
-            applicants.append(applicant)
+
+            offer_webhook = latest_offer.get(email)
+            if offer_webhook:
+                applicant["offer_letter_path"] = offer_webhook.get("offer_letter_path")
+                applicant["offer_responded_at"] = offer_webhook.get("responded_at")
 
         return {
             "success": True,
@@ -4071,6 +4161,36 @@ async def get_job_applicants(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(e)
         )
+
+
+_PRIVATE_PROFILE_FIELDS = {"_id", "password", "hashed_password", "updated_at", "created_at"}
+
+
+@app.get("/api/organization-jobpost/{job_id}/applicant/{candidate_email}/profile")
+async def get_applicant_full_profile(
+    job_id: str,
+    candidate_email: str,
+    current_user: dict = Depends(get_current_user)
+):
+    """Full candidate profile (as the candidate filled it) for a candidate who applied to this org's job."""
+    await _require_org_job(job_id, current_user)
+    applied = await job_applied_collection.find_one({"job_id": job_id, "email": candidate_email})
+    if not applied:
+        raise HTTPException(status_code=404, detail="This candidate has not applied to this job")
+    prof = await user_data_collection.find_one({"user_email": candidate_email}) or {}
+    profile = {k: v for k, v in prof.items() if k not in _PRIVATE_PROFILE_FIELDS}
+    profile.setdefault("name", applied.get("name", ""))
+    profile.setdefault("user_email", candidate_email)
+    return {
+        "success": True,
+        "profile": profile,
+        "application": {
+            "status": applied.get("status"),
+            "applied_at": applied.get("applied_at"),
+            "resume_url": applied.get("resume_url"),
+            "previous_rounds": applied.get("previous_rounds") or [],
+        },
+    }
 
 
 @app.get("/api/organization-jobpost/closed")
@@ -4102,31 +4222,14 @@ async def get_closed_job_posts(current_user: dict = Depends(get_current_user)):
             # Convert ObjectId to string
             job["_id"] = str(job["_id"])
 
-            # For each job, get the current status of applicants from job-applied collection
-            if job.get("applied_candidates"):
-                for candidate in job["applied_candidates"]:
-                    # Get status from job-applied collection
-                    applied_record = await job_applied_collection.find_one({
-                        "job_id": job["job_id"],
-                        "email": candidate["email"]
-                    })
-                    if applied_record:
-                        candidate["status"] = applied_record.get("status", "applied")
-                        candidate["applied_at"] = applied_record.get("applied_at")
-                    else:
-                        candidate["status"] = "applied"
-
-            # Count offer_accepted applicants AFTER updating statuses
-            # This ensures the count matches the actual candidates in applied_candidates array
-            offer_accepted_count = 0
-            if job.get("applied_candidates"):
-                offer_accepted_count = sum(1 for candidate in job["applied_candidates"] 
-                                          if candidate.get("status") == "offer_accepted")
-            
-            # Add offer_accepted_count to job object
-            job["offer_accepted_count"] = offer_accepted_count
 
             jobs.append(job)
+
+        await _fill_candidate_statuses(jobs)
+        for job in jobs:
+            job["offer_accepted_count"] = sum(
+                1 for c in (job.get("applied_candidates") or []) if c.get("status") == "offer_accepted"
+            )
 
         return {
             "success": True,
@@ -4183,10 +4286,13 @@ async def move_expired_jobs_to_ongoing():
 
 
 @app.post("/api/admin/manage-job-status")
-async def manage_job_status():
+async def manage_job_status(current_user: dict = Depends(get_current_user)):
     """
-    Admin endpoint to move expired jobs to ongoing (can be called periodically)
+    Move expired jobs to ongoing. Requires a logged-in organization user.
+    (Also runs automatically every few minutes in the background.)
     """
+    if current_user.get("user_type") != "organization":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only organizations can access this endpoint")
     try:
         moved_count = await move_expired_jobs_to_ongoing()
         return {
@@ -4299,7 +4405,7 @@ async def apply_for_job(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Could not extract text from your resume. Please ensure the PDF contains readable text."
                 )
-            parsed_resume_data = parser.parse(resume_text)
+            parsed_resume_data = await asyncio.to_thread(parser.parse, resume_text)
         except ValueError as e:
             print(f"❌ [APPLY] Resume parse error: {e}")
             raise HTTPException(
@@ -4330,7 +4436,7 @@ Notes: {job_details.get('notes', '')}"""
         # Build employees_data from org for previous-employee comparison
         org_email = job_details.get("company", {}).get("email")
         org_data = await organization_data_collection.find_one({"email": org_email}) if org_email else None
-        employees_data = _build_employees_data_from_org(static_dir, org_data)
+        employees_data = await asyncio.to_thread(_build_employees_data_from_org, static_dir, org_data)
 
         # Run comparator agent (AI evaluation) with previous employees
         additional_info = {}
@@ -4338,14 +4444,15 @@ Notes: {job_details.get('notes', '')}"""
             additional_info["additional_details"] = user_additional_details
         try:
             comparator = ComparatorAgent(employees_data=employees_data)
-            ai_evaluation = comparator.process(
+            ai_evaluation = await asyncio.to_thread(
+                comparator.process,
                 candidate_data=parsed_resume_data,
                 job_description=jd_text,
                 additional_info=additional_info
             )
         except Exception as e:
             print(f"⚠️ [APPLY] ComparatorAgent error (continuing without AI summary): {e}")
-            ai_evaluation = user_additional_details or ""
+            ai_evaluation = ""  # don't duplicate the user's own details
 
         combined_details = (user_additional_details + "\n\n--- AI Evaluation ---\n" + ai_evaluation).strip() if user_additional_details else ai_evaluation
 
@@ -4411,8 +4518,7 @@ async def get_all_open_jobs(current_user: dict = Depends(get_current_user)):
                 detail="Only candidates can view job listings"
             )
 
-        # First, automatically move any expired jobs to ongoing
-        await move_expired_jobs_to_ongoing()
+        # Expired jobs are moved to ongoing by a background task (see _job_status_scheduler)
 
         # Get all open jobs
         jobs_cursor = open_jobs_collection.find({}).sort("created_at", -1)
@@ -4421,6 +4527,10 @@ async def get_all_open_jobs(current_user: dict = Depends(get_current_user)):
         async for job in jobs_cursor:
             # Convert ObjectId to string
             job["_id"] = str(job["_id"])
+            # Privacy: never send other applicants' details to candidates
+            others = job.pop("applied_candidates", None) or []
+            job["applicant_count"] = len(others)
+            job["applied_candidates"] = [{"email": c.get("email")} for c in others if c.get("email") == current_user.get("email")]
             jobs.append(job)
 
         return {
@@ -4436,6 +4546,65 @@ async def get_all_open_jobs(current_user: dict = Depends(get_current_user)):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(e)
         )
+
+
+_CANDIDATE_HIDDEN_JOB_FIELDS = ("applied_candidates", "ai_interview_settings", "created_by", "linkedin_post", "salesforce")
+
+
+def _candidate_safe_details(text: str) -> str:
+    """Candidates see their own submitted details, never the internal AI evaluation."""
+    return (text or "").split("--- AI Evaluation ---")[0].strip()
+
+
+def _candidate_round_timeline(applied: dict, invites: list) -> list:
+    """Round history for the candidate: what happened and when. No scores, comments or interviewer feedback."""
+    rounds = []
+    for pr in applied.get("previous_rounds") or []:
+        is_ai = pr.get("type") == "ai_interview"
+        outcome = (pr.get("interview_outcome") or "").lower()
+        attended = (pr.get("candidate_attended") or "").lower()
+        if is_ai:
+            result = "Completed - under review"
+        elif attended == "no":
+            result = "Did not attend"
+        elif outcome == "reschedule":
+            result = "Rescheduled"
+        elif outcome == "proceed":
+            result = "Cleared"
+        elif outcome == "selected":
+            result = "Selected"
+        elif outcome == "rejected":
+            result = "Not selected"
+        else:
+            result = "Completed"
+        rounds.append({
+            "round": pr.get("round") or "Interview round",
+            "mode": "AI interview" if is_ai else "Interview",
+            "date": pr.get("interview_date") or "",
+            "time": pr.get("interview_time") or "",
+            "status": "completed",
+            "result": result,
+        })
+    for inv in invites:
+        st = inv.get("status")
+        if st in ("cancelled", "completed"):
+            continue
+        is_ai = bool(inv.get("is_ai_interview"))
+        entry = {
+            "round": inv.get("round") or "Interview round",
+            "mode": "AI interview" if is_ai else ("Offline interview" if inv.get("location_type") == "offline" else "Online interview"),
+            "date": inv.get("selected_date") or "",
+            "time": inv.get("selected_time") or "",
+            "status": "scheduled" if st == "submitted" else "invited",
+            "result": "Upcoming" if st == "submitted" else ("Waiting for you to take the AI interview" if is_ai else "Waiting for you to pick a time"),
+        }
+        if st == "submitted":
+            entry["meeting_link"] = inv.get("meeting_link") or ""
+            entry["location"] = inv.get("location") or ""
+        if is_ai and inv.get("interview_link"):
+            entry["interview_link"] = inv.get("interview_link")
+        rounds.append(entry)
+    return rounds
 
 
 @app.get("/api/jobs/applied")
@@ -4472,19 +4641,32 @@ async def get_user_applied_jobs(current_user: dict = Depends(get_current_user)):
             for collection_name, collection in collections:
                 job_details = await collection.find_one({"job_id": job_id})
                 if job_details:
-                    print(f"✅ Found job {job_id} in {collection_name} collection")
+                    job_details["job_status"] = collection_name
                     break
+
+            invites = []
+            async for inv in interview_webhook_collection.find(
+                {"job_id": job_id, "applicantEmail": current_user["email"]},
+                {"_id": 0, "round": 1, "status": 1, "is_ai_interview": 1, "location_type": 1, "selected_date": 1,
+                 "selected_time": 1, "meeting_link": 1, "location": 1, "interview_link": 1, "created_at": 1},
+            ).sort("created_at", 1):
+                invites.append(inv)
+            rounds = _candidate_round_timeline(applied_job, invites)
 
             if job_details:
                 # Convert ObjectId to string
                 job_details["_id"] = str(job_details["_id"])
+                for _f in _CANDIDATE_HIDDEN_JOB_FIELDS:
+                    job_details.pop(_f, None)
 
                 # Combine applied job data with full job details
                 combined_job = {
                     **job_details,
                     "application_status": applied_job.get("status", "applied"),
                     "applied_at": applied_job.get("applied_at"),
-                    "additional_details": applied_job.get("additional_details", "")
+                    "updated_at": applied_job.get("updated_at"),
+                    "additional_details": _candidate_safe_details(applied_job.get("additional_details", "")),
+                    "rounds": rounds,
                 }
                 applied_jobs.append(combined_job)
             else:
@@ -4501,7 +4683,8 @@ async def get_user_applied_jobs(current_user: dict = Depends(get_current_user)):
                     "location": "Info not given",
                     "application_status": applied_job.get("status", "applied"),
                     "applied_at": applied_job.get("applied_at"),
-                    "additional_details": applied_job.get("additional_details", ""),
+                    "additional_details": _candidate_safe_details(applied_job.get("additional_details", "")),
+                    "rounds": rounds,
                     "job_status": "unknown"
                 }
                 applied_jobs.append(basic_job)
@@ -4521,6 +4704,50 @@ async def get_user_applied_jobs(current_user: dict = Depends(get_current_user)):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(e)
         )
+
+
+@app.get("/api/jobs/{job_id}/company")
+async def get_company_profile_for_job(job_id: str):
+    """
+    Public company profile shown to candidates (from a job).
+    Excludes employees, team members, credits/payments and integrations.
+    """
+    job = await _find_job_any_state(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    org_email = (job.get("company") or {}).get("email", "")
+    org = await organization_data_collection.find_one({"email": org_email}) or {}
+    logo_url = ""
+    logo_path = org.get("logo_path") or ""
+    if logo_path:
+        try:
+            logo_url = generate_presigned_url(logo_path) if is_s3_url(logo_path) else logo_path
+        except Exception:
+            logo_url = ""
+    open_roles = []
+    async for j in open_jobs_collection.find(
+        {"company.email": org_email},
+        {"_id": 0, "job_id": 1, "role": 1, "location": 1, "job_type": 1, "application_close_date": 1},
+    ).sort("created_at", -1).limit(20):
+        open_roles.append(j)
+    return {
+        "success": True,
+        "company": {
+            "name": org.get("name") or (job.get("company") or {}).get("name", ""),
+            "logo_url": logo_url or "",
+            "industry": org.get("category", ""),
+            "company_size": org.get("company_size", ""),
+            "founded": org.get("founded", ""),
+            "website": org.get("website", ""),
+            "email": org.get("email", ""),
+            "phone": org.get("number", ""),
+            "location": org.get("location", ""),
+            "about": org.get("about_company", ""),
+            "linkedin_url": org.get("linkedin_link", ""),
+            "twitter_url": org.get("instagram_link", ""),
+        },
+        "open_roles": open_roles,
+    }
 
 
 @app.get("/api/public/jobs/{job_id}")
@@ -4922,6 +5149,7 @@ class SendInterviewFormRequest(BaseModel):
     job_id: str
     location_type: str  # "online" or "offline"
     is_ai_interview: Optional[bool] = False  # NEW: Flag for AI interview
+    ai_interview_settings: Optional[Dict[str, Any]] = None  # questions, duration, difficulty, type, focus
 
 @app.post("/api/send-interview-form")
 async def send_interview_form(
@@ -5017,11 +5245,20 @@ async def send_interview_form(
         
         # Create unique webhook ID for this interview request
         webhook_id = str(uuid.uuid4())
+
+        _ai_settings = None
+        if is_ai_interview:
+            from services.realtime_interview import normalize_interview_settings
+            _ai_settings = normalize_interview_settings(request.ai_interview_settings)
+            # remember as this job's default for the next candidate
+            for _coll in [open_jobs_collection, ongoing_jobs_collection, closed_jobs_collection]:
+                await _coll.update_one({"job_id": request.job_id}, {"$set": {"ai_interview_settings": _ai_settings}})
         
         # Create form link or AI interview link
         if is_ai_interview:
             # AI interview direct link
-            form_link = f"{frontend_url}/ai-interview?job_id={request.job_id}&email={request.applicantEmail}"
+            # token = webhook_id (random UUID) so only the invited candidate can open the interview
+            form_link = f"{frontend_url}/ai-interview?token={webhook_id}"
         else:
             # Regular interview scheduling form
             form_link = f"{frontend_url}/schedule-interview?webhook_id={webhook_id}&applicantEmail={request.applicantEmail}&applicantName={request.applicantName}&orgEmail={request.orgEmail}&orgName={request.orgName}&round={request.round}&team={request.team}"
@@ -5039,6 +5276,8 @@ async def send_interview_form(
             "location_type": request.location_type if not is_ai_interview else "ai_online",
             "is_ai_interview": is_ai_interview,
             "interview_link": form_link if is_ai_interview else "",
+            "token_required": bool(is_ai_interview),
+            "ai_interview_settings": _ai_settings if is_ai_interview else None,
             "created_at": datetime.utcnow()
         })
         
@@ -5851,6 +6090,17 @@ async def submit_interview_feedback(request: InterviewFeedbackRequest):
                         }
                     )
         
+        # Tell the candidate what happened in this round
+        if request.candidate_attended == "no":
+            _event = "no_show"
+        elif request.candidate_attended == "reschedule":
+            _event = "round_rescheduled"
+        else:
+            _event = {"rejected": "rejected", "proceed": "round_cleared", "selected": "selected"}.get(request.interview_outcome, "")
+        if _event:
+            await _notify_candidate_for_job(job_id, applicant_email, _event, round_name=round_name or "",
+                                            name=feedback_record.get("applicant_name", ""))
+
         # Mark feedback as submitted
         await interview_feedback_collection.update_one(
             {"feedback_id": request.feedback_id},
@@ -7012,138 +7262,243 @@ async def submit_review_decision(
 from services.ai_interview_service import AIInterviewAgent, MongoDBTranscriptStorage
 from fastapi import WebSocket, WebSocketDisconnect
 
+class StartAIInterviewRequest(BaseModel):
+    token: Optional[str] = None          # new links: /ai-interview?token=<invite id>
+    job_id: Optional[str] = None         # legacy links only (sent before tokens existed)
+    email: Optional[str] = None
+
+
+async def _resolve_ai_interview_invite(token: Optional[str], job_id: Optional[str], email: Optional[str]) -> dict:
+    """Return the AI-interview invite (interview_webhooks doc) or raise 4xx."""
+    if token:
+        invite = await interview_webhook_collection.find_one({"webhook_id": token, "is_ai_interview": True})
+        if not invite:
+            raise HTTPException(status_code=404, detail="This interview link is invalid. Please use the link from your invitation email.")
+        if invite.get("status") == "cancelled":
+            raise HTTPException(status_code=410, detail="This interview link was replaced by a newer invitation. Please use the link from your latest email.")
+        return invite
+    # Legacy link (job_id + email). Only allowed for invites created before secure tokens existed.
+    if not job_id or not email:
+        raise HTTPException(status_code=400, detail="This interview link is incomplete. Please use the link from your invitation email.")
+    invite = await interview_webhook_collection.find_one(
+        {"applicantEmail": email, "job_id": job_id, "is_ai_interview": True, "status": {"$nin": ["cancelled"]}},
+        sort=[("created_at", -1)],
+    )
+    if not invite or invite.get("token_required"):
+        raise HTTPException(status_code=403, detail="This interview link is not valid. Please use the link from your latest invitation email.")
+    return invite
+
+
+async def _notify_candidate_for_job(job_id: str, email: str, event: str, round_name: str = "", name: str = "") -> None:
+    """Email the candidate about a status change (background, never fails the request)."""
+    from services.candidate_notifications import notify_candidate_background
+    job = await _find_job_any_state(job_id) or {}
+    if not name:
+        applied = await job_applied_collection.find_one({"job_id": job_id, "email": email}, {"name": 1})
+        name = (applied or {}).get("name", "")
+    notify_candidate_background(
+        email, event, name=name, role=job.get("role", ""),
+        company=(job.get("company") or {}).get("name", ""), round_name=round_name or "",
+    )
+
+
+async def _find_job_any_state(job_id: str) -> Optional[dict]:
+    for collection in [open_jobs_collection, ongoing_jobs_collection, closed_jobs_collection]:
+        job = await collection.find_one({"job_id": job_id})
+        if job:
+            return job
+    return None
+
+
+def _job_fallback_text(job: dict) -> str:
+    pkg_min = job.get("job_package_lpa_min")
+    pkg_max = job.get("job_package_lpa_max")
+    if pkg_min is not None and pkg_max is not None and pkg_min != pkg_max:
+        pkg_str = f"{pkg_min} - {pkg_max} LPA"
+    else:
+        pkg_str = f"{job.get('job_package_lpa', 'Info not given')} LPA"
+    return (
+        f"Job Role: {job.get('role', 'Info not given')}\n"
+        f"Location: {job.get('location', 'Info not given')}\n"
+        f"Job Type: {job.get('job_type', 'Info not given')}\n"
+        f"Package: {pkg_str}\n"
+        f"Notes: {job.get('notes', 'Info not given')}"
+    )
+
+
+async def _load_ai_interview_context(job_id: str, email: str) -> dict:
+    """JD text, resume text and names used to build the interviewer prompt."""
+    job = await _find_job_any_state(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    applicant = await job_applied_collection.find_one({"job_id": job_id, "email": email})
+    if not applicant:
+        raise HTTPException(status_code=404, detail="Applicant not found for this job")
+
+    jd_text = await asyncio.to_thread(_read_text_from_static_file_or_s3, static_dir, job.get("file_path", "")) or ""
+    if not jd_text:
+        jd_text = _job_fallback_text(job)
+
+    resume_text = await asyncio.to_thread(_read_text_from_static_file_or_s3, static_dir, applicant.get("resume_url", "")) or ""
+    if not resume_text:
+        profile = await user_data_collection.find_one({"user_email": email})
+        if profile:
+            resume_text = await asyncio.to_thread(
+                _read_text_from_static_file_or_s3, static_dir,
+                profile.get("resumeUrl") or profile.get("resume_url") or ""
+            ) or ""
+    return {
+        "job": job,
+        "applicant": applicant,
+        "jd_text": jd_text,
+        "resume_text": resume_text,
+        "role": job.get("role", ""),
+        "company": (job.get("company") or {}).get("name", ""),
+        "candidate_name": applicant.get("name", ""),
+    }
+
+
 @app.post("/api/ai-interview/start")
-async def start_ai_interview(
-    job_id: str = Body(...),
-    email: str = Body(...)
-):
+async def start_ai_interview(request: StartAIInterviewRequest):
     """
-    Initialize AI interview session.
-    Fetch JD and resume from MongoDB, return session_id and WebSocket URL.
+    Open (or resume) an AI interview session for the invited candidate.
+    Returns a secret session_id used by the following calls.
     """
+    from services.realtime_interview import normalize_interview_settings
     try:
-        # Fetch job details from all job collections
-        job = None
-        for collection in [open_jobs_collection, ongoing_jobs_collection, closed_jobs_collection]:
-            job = await collection.find_one({"job_id": job_id})
-            if job:
-                break
-        
-        if not job:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Job not found"
-            )
-        
-        # Extract JD text from file (supports PDF, DOCX, TXT)
-        jd_text = _read_text_from_static_file_or_s3(static_dir, job.get("file_path", ""))
-        if not jd_text:
-            pkg_min = job.get('job_package_lpa_min')
-            pkg_max = job.get('job_package_lpa_max')
-            if pkg_min is not None and pkg_max is not None and pkg_min != pkg_max:
-                pkg_str = f"{pkg_min} - {pkg_max} LPA"
-            else:
-                pkg_str = f"{job.get('job_package_lpa', 'Info not given')} LPA"
-            jd_text = f"""Job Role: {job.get('role', 'Info not given')}
-Location: {job.get('location', 'Info not given')}
-Job Type: {job.get('job_type', 'Info not given')}
-Package: {pkg_str}
-Number of Openings: {job.get('number_of_openings', 'Info not given')}
-Notes: {job.get('notes', 'Info not given')}"""
-        
-        # Fetch applicant details
-        applicant = await job_applied_collection.find_one({
-            "job_id": job_id,
-            "email": email
-        })
-        
-        if not applicant:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Applicant not found for this job"
-            )
-        
-        # Extract resume text (supports PDF, DOCX, TXT); fallback to user_data if job_applied has no resume_url
-        resume_text = _read_text_from_static_file_or_s3(static_dir, applicant.get("resume_url", ""))
-        if not resume_text and applicant.get("email"):
-            user_profile = await user_data_collection.find_one({"user_email": applicant["email"]})
-            if user_profile:
-                resume_text = _read_text_from_static_file_or_s3(
-                    static_dir,
-                    user_profile.get("resumeUrl") or user_profile.get("resume_url") or ""
-                )
-        
-        # Create session
-        session_id = str(uuid.uuid4())
-        
-        # Check if interview already completed
+        invite = await _resolve_ai_interview_invite(request.token, request.job_id, request.email)
+        job_id = invite["job_id"]
+        email = invite["applicantEmail"]
+
         existing_completed = await interview_feedback_collection.find_one({
-            "applicant_email": email,
-            "job_id": job_id,
-            "type": "ai_interview",
-            "status": "completed"
+            "applicant_email": email, "job_id": job_id, "type": "ai_interview", "status": "completed"
         })
-        
         if existing_completed:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Interview already completed. This link can only be used once."
-            )
-        
-        # Get webhook record to find round name
-        webhook = await interview_webhook_collection.find_one({
-            "applicantEmail": email,
-            "job_id": job_id,
-            "is_ai_interview": True,
-            "status": {"$ne": "completed"}
-        })
-        
-        round_name = webhook.get("round", "Initial Screening Round") if webhook else "Initial Screening Round"
-        
-        # Get IST time (UTC + 5:30)
-        from datetime import timedelta
+            raise HTTPException(status_code=400, detail="Interview already completed. This link can only be used once.")
+
+        job = await _find_job_any_state(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        applicant = await job_applied_collection.find_one({"job_id": job_id, "email": email})
+        if not applicant:
+            raise HTTPException(status_code=404, detail="Applicant not found for this job")
+
+        settings = normalize_interview_settings(invite.get("ai_interview_settings") or job.get("ai_interview_settings"))
         ist_now = datetime.utcnow() + timedelta(hours=5, minutes=30)
-        
-        # Store initial interview feedback record
-        await interview_feedback_collection.insert_one({
-            "feedback_id": session_id,
-            "job_id": job_id,
-            "applicant_email": email,
-            "applicant_name": applicant.get("name", ""),
-            "round": round_name,
-            "type": "ai_interview",
-            "session_id": session_id,
-            "transcript": [],
-            "recording_path": "",
-            "started_at": ist_now,  # Store in IST
-            "status": "incomplete"
-        })
-        
-        # Get backend URL from environment
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:5555")
-        ws_protocol = "wss" if backend_url.startswith("https") else "ws"
-        ws_host = backend_url.replace("http://", "").replace("https://", "")
-        
-        print(f"✅ AI interview session created: {session_id} for {email} (job: {job_id})")
-        
+
+        # Resume an unfinished session (internet dropped / page refreshed) instead of starting over
+        open_session = await interview_feedback_collection.find_one(
+            {"job_id": job_id, "applicant_email": email, "type": "ai_interview",
+             "status": {"$in": ["incomplete", "in_progress"]}},
+            sort=[("started_at", -1)],
+        )
+        resume_window = timedelta(minutes=settings["duration_minutes"] + 30)
+        if open_session and isinstance(open_session.get("started_at"), datetime) and ist_now - open_session["started_at"] < resume_window:
+            session_id = open_session["feedback_id"]
+            resumed = len(open_session.get("transcript") or []) > 0
+            started_at = open_session["started_at"]
+            settings = normalize_interview_settings(open_session.get("interview_settings") or settings)
+        else:
+            session_id = str(uuid.uuid4())
+            resumed = False
+            started_at = ist_now
+            await interview_feedback_collection.insert_one({
+                "feedback_id": session_id,
+                "session_id": session_id,
+                "invite_token": invite.get("webhook_id"),
+                "job_id": job_id,
+                "applicant_email": email,
+                "applicant_name": applicant.get("name", ""),
+                "round": invite.get("round") or "Initial Screening Round",
+                "type": "ai_interview",
+                "transport": "webrtc",
+                "interview_settings": settings,
+                "transcript": [],
+                "recording_path": "",
+                "connect_count": 0,
+                "started_at": ist_now,  # IST
+                "status": "incomplete",
+            })
+
+        elapsed = (ist_now - started_at).total_seconds()
+        remaining = max(60, int(settings["duration_minutes"] * 60 - elapsed))
         return {
             "success": True,
             "session_id": session_id,
-            "ws_url": f"{ws_protocol}://{ws_host}/ws/ai-interview/{session_id}",
-            "jd_content": jd_text[:2000],  # Limit for initial load
-            "resume_content": resume_text[:2000]  # Limit for initial load
+            "resumed": resumed,
+            "candidate_name": applicant.get("name", ""),
+            "role": job.get("role", ""),
+            "company": (job.get("company") or {}).get("name", ""),
+            "round": invite.get("round") or "Initial Screening Round",
+            "duration_minutes": settings["duration_minutes"],
+            "remaining_seconds": remaining,
         }
-    
     except HTTPException:
         raise
     except Exception as e:
         print(f"❌ Error starting AI interview: {e}")
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(e)
-        )
+        raise HTTPException(status_code=500, detail="Could not start the interview. Please try again.")
+
+
+class RTCConnectRequest(BaseModel):
+    session_id: str
+    sdp: str
+
+
+MAX_AI_INTERVIEW_CONNECTS = 6
+
+
+@app.post("/api/ai-interview/rtc-connect")
+async def ai_interview_rtc_connect(request: RTCConnectRequest):
+    """
+    WebRTC signaling: forward the browser's SDP offer to OpenAI Realtime and return the answer.
+    Audio then flows directly browser <-> OpenAI. A server-side listener saves the transcript.
+    """
+    from services.realtime_interview import (
+        build_interview_instructions, build_session_config, create_call,
+        start_sideband_monitor, RealtimeCallError,
+    )
+    feedback = await interview_feedback_collection.find_one({"feedback_id": request.session_id, "type": "ai_interview"})
+    if not feedback:
+        raise HTTPException(status_code=404, detail="Interview session not found")
+    if feedback.get("status") == "completed":
+        raise HTTPException(status_code=400, detail="Interview already completed")
+    if int(feedback.get("connect_count") or 0) >= MAX_AI_INTERVIEW_CONNECTS:
+        raise HTTPException(status_code=429, detail="Too many reconnect attempts. Please contact the recruiter.")
+    if not request.sdp or "v=0" not in request.sdp:
+        raise HTTPException(status_code=400, detail="Invalid connection offer")
+
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=503, detail="AI interview service is not configured. Please contact the recruiter.")
+
+    ctx = await _load_ai_interview_context(feedback["job_id"], feedback["applicant_email"])
+    instructions = build_interview_instructions(
+        jd_text=ctx["jd_text"],
+        resume_text=ctx["resume_text"],
+        settings=feedback.get("interview_settings"),
+        candidate_name=ctx["candidate_name"],
+        role_name=ctx["role"],
+        company_name=ctx["company"],
+        round_name=feedback.get("round", ""),
+        previous_transcript=feedback.get("transcript") or None,
+    )
+    try:
+        answer_sdp, call_id = await create_call(api_key, request.sdp, build_session_config(instructions))
+    except RealtimeCallError as e:
+        raise HTTPException(status_code=e.status_code, detail="Could not connect to the AI interviewer. Please try again.")
+
+    await interview_feedback_collection.update_one(
+        {"feedback_id": request.session_id},
+        {"$set": {"status": "in_progress", "call_id": call_id, "updated_at": datetime.utcnow()},
+         "$inc": {"connect_count": 1},
+         "$push": {"call_ids": call_id}},
+    )
+    if call_id:
+        start_sideband_monitor(api_key, call_id, request.session_id, interview_feedback_collection)
+    else:
+        print(f"⚠️ No call_id from OpenAI for session {request.session_id}; transcript will not be saved")
+    return {"sdp": answer_sdp}
 
 
 class SaveCalibrationRequest(BaseModel):
@@ -7287,7 +7642,7 @@ Notes: {job.get('notes', 'Info not given')}"""
             await websocket.close(code=1011, reason="OpenAI API key not configured")
             return
         
-        print(f"✅ OpenAI API Key loaded: {openai_key[:20]}...")
+        print("✅ OpenAI API Key loaded")
         
         # Create MongoDB storage
         storage = MongoDBTranscriptStorage(interview_feedback_collection)
@@ -7556,38 +7911,41 @@ async def _run_face_eye_analysis(session_id: str, camera_url: str, calibration_u
 async def complete_ai_interview(
     background_tasks: BackgroundTasks,
     session_id: str = Body(...),
-    job_id: str = Body(...),
-    email: str = Body(...),
+    job_id: Optional[str] = Body(None),
+    email: Optional[str] = Body(None),
 ):
     """
     Mark AI interview as complete.
     Move round to previous_rounds and update candidate status.
+    The secret session_id identifies the interview; job_id/email (if sent) must match it.
     """
     try:
-        # Get IST time (UTC + 5:30)
-        from datetime import timedelta
         ist_now = datetime.utcnow() + timedelta(hours=5, minutes=30)
-        
-        # Update interview feedback status
+
+        feedback = await interview_feedback_collection.find_one({"feedback_id": session_id, "type": "ai_interview"})
+        if not feedback:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Interview feedback not found")
+        if (job_id and job_id != feedback.get("job_id")) or (email and email.lower() != str(feedback.get("applicant_email", "")).lower()):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Session does not match this interview")
+        if feedback.get("status") == "completed":
+            return {"success": True, "message": "Interview already completed"}
+        job_id = feedback.get("job_id")
+        email = feedback.get("applicant_email")
+
+        # WebRTC session: give the last transcript lines a moment to arrive, then hang up
+        if feedback.get("call_id"):
+            from services.realtime_interview import hangup_call, stop_sideband_monitor
+            await asyncio.sleep(2.5)
+            api_key = os.getenv("OPENAI_API_KEY")
+            if api_key:
+                await hangup_call(api_key, feedback["call_id"])
+            stop_sideband_monitor(session_id)
+
         await interview_feedback_collection.update_one(
             {"feedback_id": session_id},
-            {
-                "$set": {
-                    "status": "completed",
-                    "completed_at": ist_now  # Store in IST
-                }
-            }
+            {"$set": {"status": "completed", "completed_at": ist_now}}  # IST
         )
-        
-        # Get feedback record to find round info
         feedback = await interview_feedback_collection.find_one({"feedback_id": session_id})
-        
-        if not feedback:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Interview feedback not found"
-            )
-        
         round_name = feedback.get("round", "Initial Screening Round")
         recording_path = feedback.get("recording_path", "")
         applicant_name = feedback.get("applicant_name", "Unknown")
@@ -7597,9 +7955,9 @@ async def complete_ai_interview(
         completed_at = feedback.get("completed_at", datetime.utcnow())
         
         # Convert UTC to IST (UTC + 5:30)
-        from datetime import timedelta
+        pass  # timedelta imported at module level
         if isinstance(started_at, datetime):
-            ist_time = started_at + timedelta(hours=5, minutes=30)
+            ist_time = started_at  # already stored in IST at start
         else:
             ist_time = datetime.utcnow() + timedelta(hours=5, minutes=30)
         
@@ -7647,6 +8005,9 @@ async def complete_ai_interview(
             }
         )
         
+        await _notify_candidate_for_job(job_id, email, "ai_interview_received", round_name=round_name,
+                                        name=feedback.get("applicant_name", ""))
+
         # Run LLM evaluation (JD + transcript -> score + suggestion) and store in feedback
         transcript_list = feedback.get("transcript") or []
         jd_text = ""

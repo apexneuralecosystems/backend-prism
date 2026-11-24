@@ -29,8 +29,7 @@ for key in ["FROM_EMAIL", "EMAIL_PASSWORD", "SMTP_SERVER", "SMTP_PORT"]:
     value = os.getenv(key)
     if value:
         if "PASSWORD" in key:
-            masked = "***" + value[-4:] if len(value) > 4 else "***"
-            print(f"   {key} = {masked}")
+            print(f"   {key} = (set)")
         else:
             print(f"   {key} = {value[:30]}..." if len(value) > 30 else f"   {key} = {value}")
     else:
@@ -441,7 +440,7 @@ def send_demo_request_email(
     if not from_email or not password:
         print(f"\n❌ [send_demo_request_email] Email credentials from .env not found!")
         print(f"   FROM_EMAIL is missing: {not from_email} (value: {repr(from_email)})")
-        print(f"   EMAIL_PASSWORD is missing: {not password} (value: {repr(password)})")
+        print(f"   EMAIL_PASSWORD is missing: {not password}")
         return False
     
     if not to_email:

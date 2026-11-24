@@ -40,3 +40,7 @@ deleted_files/
 auth-backend/
 *.log
 *.tmp
+outbox/
+local_s3/
+.venv/
+.env

@@ -237,9 +237,7 @@ class AIInterviewAgent:
             print(f"🔗 Attempting to connect to OpenAI Realtime API...")
             logger.info(f"🔗 Connecting to OpenAI Realtime API...")
             logger.info(f"   Model: {self.model}")
-            logger.info(f"   API Key: {self.openai_api_key[:20]}...")
             print(f"   Model: {self.model}")
-            print(f"   API Key: {self.openai_api_key[:20]}...")
             
             openai_url = f"wss://api.openai.com/v1/realtime?model={self.model}"
             openai_headers = {
