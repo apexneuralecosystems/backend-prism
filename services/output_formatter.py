@@ -94,6 +94,150 @@ STR_LIST = {"type": "array", "items": {"type": "string"}}
 RECOMMENDATION_ENUM = {"type": "string", "enum": RECOMMENDATIONS}
 
 
+# --------------------------------------------------------------------------- #
+# Schema conformance: never hand callers a dict with missing / wrong-typed fields
+# --------------------------------------------------------------------------- #
+
+_SAFE_ENUM_DEFAULTS = ("maybe", "unknown", "none", "not_available", "other", "consider", "no")
+
+
+def _default_for(schema: Dict[str, Any]) -> Any:
+    if "anyOf" in schema:
+        return None
+    if "enum" in schema:
+        enum = schema["enum"]
+        for safe in _SAFE_ENUM_DEFAULTS:
+            if safe in enum:
+                return safe
+        return enum[-1] if enum else ""
+    t = schema.get("type")
+    if isinstance(t, list):
+        t = next((x for x in t if x != "null"), "string")
+    return {"string": "", "integer": 0, "number": 0, "boolean": False, "array": [],
+            "object": None}.get(t, "")
+
+
+def missing_required(data: Any, schema: Dict[str, Any], path: str = "") -> List[str]:
+    """Dotted paths of required properties that are absent or null (objects, recursive)."""
+    out: List[str] = []
+    if schema.get("type") != "object" or not isinstance(data, dict):
+        return out
+    props = schema.get("properties", {})
+    for key in schema.get("required", list(props.keys())):
+        sub = props.get(key, {})
+        val = data.get(key)
+        p = f"{path}.{key}" if path else key
+        nullable = "anyOf" in sub or (isinstance(sub.get("type"), list) and "null" in sub.get("type"))
+        if key not in data or (val is None and not nullable):
+            out.append(p)
+        elif sub.get("type") == "object":
+            out.extend(missing_required(val, sub, p))
+    return out
+
+
+def conform(data: Any, schema: Dict[str, Any]) -> Any:
+    """Coerce ``data`` to ``schema``: fill missing fields, fix types, drop unknown keys."""
+    if "anyOf" in schema:
+        if data is None:
+            return None
+        for opt in schema["anyOf"]:
+            if opt.get("type") != "null":
+                return conform(data, opt)
+        return data
+    t = schema.get("type")
+    if isinstance(t, list):
+        if data is None and "null" in t:
+            return None
+        t = next((x for x in t if x != "null"), "string")
+    if "enum" in schema:
+        val = str(data).strip().lower().replace(" ", "_") if data is not None else ""
+        lowered = {str(e).lower(): e for e in schema["enum"]}
+        return lowered.get(val, _default_for(schema))
+    if t == "object":
+        props = schema.get("properties", {})
+        src = data if isinstance(data, dict) else {}
+        out = {}
+        for key, sub in props.items():
+            if key in src and src[key] is not None:
+                out[key] = conform(src[key], sub)
+            else:
+                d = _default_for(sub)
+                out[key] = conform({}, sub) if (sub.get("type") == "object" and d is None) else d
+        return out
+    if t == "array":
+        item_schema = schema.get("items", {"type": "string"})
+        if data is None:
+            return []
+        if not isinstance(data, list):
+            data = [] if (isinstance(data, str) and not data.strip()) else [data]
+        items = [conform(x, item_schema) for x in data if x is not None]
+        if item_schema.get("type") == "string":
+            items = [x for x in items if x != ""]
+        return items
+    if t == "string":
+        if data is None:
+            return ""
+        if isinstance(data, list):
+            return ", ".join(str(x) for x in data if x is not None)
+        if isinstance(data, dict):
+            return json.dumps(data, ensure_ascii=False)
+        return str(data)
+    if t in ("integer", "number"):
+        try:
+            if isinstance(data, bool):
+                data = int(data)
+            if isinstance(data, str):
+                m = re.search(r"-?\d+(?:\.\d+)?", data)
+                data = float(m.group(0)) if m else 0
+            num = float(data)
+            if num != num:  # NaN
+                num = 0
+            lo, hi = schema.get("minimum"), schema.get("maximum")
+            if lo is not None:
+                num = max(lo, num)
+            if hi is not None:
+                num = min(hi, num)
+            return int(round(num)) if t == "integer" else num
+        except (TypeError, ValueError):
+            return 0
+    if t == "boolean":
+        if isinstance(data, str):
+            return data.strip().lower() in ("true", "yes", "1", "y")
+        return bool(data)
+    return data
+
+
+def _retry_note(missing: List[str], error: str = "") -> str:
+    if missing:
+        return ("\n\nYour previous answer was missing these required fields: " + ", ".join(missing[:30])
+                + ". Return the COMPLETE JSON object with EVERY field from the schema. "
+                "Use an empty string, 0 or [] when the information is not available.")
+    return ("\n\nYour previous answer was not valid JSON (" + error[:120] + "). "
+            "Return ONE complete, valid JSON object that matches the schema exactly.")
+
+
+def _retryable(exc: Exception) -> bool:
+    t = str(exc).lower()
+    return any(k in t for k in ("parse json", "truncated", "empty content", "no choices"))
+
+
+def _unwrap(data: Any, schema: Dict[str, Any]) -> Any:
+    """Models sometimes wrap the answer: {"output": {...}} / {"result": {...}}."""
+    props = set(schema.get("properties", {}))
+    if isinstance(data, dict) and len(data) == 1 and props:
+        (key, inner), = data.items()
+        if key not in props and isinstance(inner, dict) and set(inner) & props:
+            return inner
+    return data
+
+
+def _finish(data: Dict[str, Any], schema: Dict[str, Any], schema_name: str) -> Dict[str, Any]:
+    missing = missing_required(data, schema)
+    if missing:
+        print(f"[ai-agent] {schema_name}: filled safe defaults for missing fields {missing[:10]}")
+    return conform(data, schema)
+
+
 def _response_format(name: str, schema: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "type": "json_schema",
@@ -131,7 +275,7 @@ def _build_messages(system_prompt: str, user_prompt: str, fallback: bool) -> Lis
     return [{"role": "system", "content": system}, {"role": "user", "content": user_prompt}]
 
 
-def call_openai_json(
+def _call_once_sync(
     *,
     system_prompt: str,
     user_prompt: str,
@@ -147,7 +291,6 @@ def call_openai_json(
     Falls back to ``json_object`` mode if the model rejects ``json_schema``.
     Raises ``AgentError`` on any failure (never returns an empty/silent result).
     """
-    client = client or get_openai_client()
     base = dict(model=model, temperature=temperature, max_tokens=max_tokens, seed=7)
     try:
         response = client.chat.completions.create(
@@ -171,7 +314,7 @@ def call_openai_json(
     return parse_llm_json(_extract_content(response))
 
 
-async def acall_openai_json(
+async def _call_once_async(
     *,
     system_prompt: str,
     user_prompt: str,
@@ -183,7 +326,6 @@ async def acall_openai_json(
     client: Any = None,
 ) -> Dict[str, Any]:
     """Async twin of :func:`call_openai_json` (uses ``AsyncOpenAI``)."""
-    client = client or get_async_openai_client()
     base = dict(model=model, temperature=temperature, max_tokens=max_tokens, seed=7)
     try:
         response = await client.chat.completions.create(
@@ -205,6 +347,78 @@ async def acall_openai_json(
         except Exception as exc2:  # noqa: BLE001
             raise AgentError(f"OpenAI request failed: {exc2}") from exc2
     return parse_llm_json(_extract_content(response))
+
+
+def call_openai_json(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    schema_name: str,
+    schema: Dict[str, Any],
+    model: str,
+    max_tokens: int = 2000,
+    temperature: float = 0.0,
+    client: Any = None,
+) -> Dict[str, Any]:
+    """Structured call with one retry when the answer is broken or incomplete.
+
+    The result ALWAYS has every schema field with the right type (missing ones get safe
+    defaults after the retry). Raises ``AgentError`` only when no usable answer comes back.
+    """
+    client = client or get_openai_client()
+    note, data = "", None
+    for attempt in range(2):
+        try:
+            data = _call_once_sync(system_prompt=system_prompt, user_prompt=user_prompt + note,
+                                   schema_name=schema_name, schema=schema, model=model,
+                                   max_tokens=max_tokens, temperature=temperature, client=client)
+        except AgentError as exc:
+            if attempt == 1 or not _retryable(exc):
+                if data is not None:
+                    return _finish(data, schema, schema_name)
+                raise
+            note = _retry_note([], str(exc))
+            continue
+        data = _unwrap(data, schema)
+        missing = missing_required(data, schema)
+        if not missing:
+            return conform(data, schema)
+        note = _retry_note(missing)
+    return _finish(data, schema, schema_name)
+
+
+async def acall_openai_json(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    schema_name: str,
+    schema: Dict[str, Any],
+    model: str,
+    max_tokens: int = 2000,
+    temperature: float = 0.0,
+    client: Any = None,
+) -> Dict[str, Any]:
+    """Async twin of :func:`call_openai_json`."""
+    client = client or get_async_openai_client()
+    note, data = "", None
+    for attempt in range(2):
+        try:
+            data = await _call_once_async(system_prompt=system_prompt, user_prompt=user_prompt + note,
+                                          schema_name=schema_name, schema=schema, model=model,
+                                          max_tokens=max_tokens, temperature=temperature, client=client)
+        except AgentError as exc:
+            if attempt == 1 or not _retryable(exc):
+                if data is not None:
+                    return _finish(data, schema, schema_name)
+                raise
+            note = _retry_note([], str(exc))
+            continue
+        data = _unwrap(data, schema)
+        missing = missing_required(data, schema)
+        if not missing:
+            return conform(data, schema)
+        note = _retry_note(missing)
+    return _finish(data, schema, schema_name)
 
 
 def parse_llm_json(content: str) -> Dict[str, Any]:

@@ -706,6 +706,8 @@ async def _ensure_indexes() -> None:
         (interview_webhook_collection, [("job_id", 1), ("applicantEmail", 1), ("created_at", -1)]),
         (offer_webhook_collection, [("job_id", 1), ("applicantEmail", 1), ("created_at", -1)]),
         (interview_feedback_collection, [("feedback_id", 1)]),
+        (job_applied_collection, [("track_token", 1)]),
+        (db["bulk_imports"], [("batch_id", 1)]),
         (interview_feedback_collection, [("job_id", 1), ("applicant_email", 1)]),
     ]
     for coll, keys in specs:
@@ -4101,8 +4103,16 @@ async def get_job_applicants(
                 latest_offer.setdefault(ow.get("applicantEmail"), ow)
 
         for applicant in applicants:
+            applicant.pop("track_token", None)
             email = applicant.get("email", "")
             user_profile = profiles.get(email)
+            if not user_profile:
+                applicant["profile"] = {
+                    "name": applicant.get("name", ""), "email": email, "phone": applicant.get("phone", ""),
+                    "location": "", "resume_url": applicant.get("resume_url", ""),
+                    "parsed_resume_data": applicant.get("parsed_resume_data"),
+                    "additional_details": applicant.get("additional_details", ""),
+                }
             if user_profile:
                 applicant["profile"] = {
                     "name": user_profile.get("name") or user_profile.get("fullName") or applicant.get("name", ""),
@@ -4166,6 +4176,41 @@ async def get_job_applicants(
 _PRIVATE_PROFILE_FIELDS = {"_id", "password", "hashed_password", "updated_at", "created_at"}
 
 
+def _profile_from_resume(applied: dict) -> dict:
+    """Profile view for candidates without a PRISM account (Quick Apply / added by HR)."""
+    pr = applied.get("parsed_resume_data") or {}
+
+    def ok(v):
+        return v and str(v).strip().lower() != "info not available in resume"
+
+    def lst(v):
+        if isinstance(v, list):
+            return [x for x in v if ok(x)]
+        return [x.strip() for x in str(v).split(",") if ok(x.strip())] if ok(v) else []
+
+    exp = []
+    for i, e in enumerate(pr.get("Experience") or []):
+        if isinstance(e, dict) and (ok(e.get("Company")) or ok(e.get("Role"))):
+            exp.append({"id": str(i), "company": e.get("Company") if ok(e.get("Company")) else "",
+                        "role": e.get("Role") if ok(e.get("Role")) else "",
+                        "description": " ".join(x for x in [e.get("Duration"), e.get("Description")] if ok(x))})
+    edu = []
+    for i, e in enumerate(pr.get("Education") or []):
+        if isinstance(e, dict) and (ok(e.get("College")) or ok(e.get("Degree"))):
+            edu.append({"id": str(i), "institute": e.get("College") if ok(e.get("College")) else "",
+                        "degree": e.get("Degree") if ok(e.get("Degree")) else "",
+                        "specialization": e.get("Specialization") if ok(e.get("Specialization")) else "",
+                        "gradeValue": e.get("Grade") if ok(e.get("Grade")) else ""})
+    loc = ", ".join(x for x in [pr.get("City"), pr.get("State"), pr.get("Country")] if ok(x))
+    return {
+        "name": applied.get("name", ""), "user_email": applied.get("email", ""), "phone": applied.get("phone", ""),
+        "location": loc, "skills": lst(pr.get("Skills")), "experience": exp, "education": edu,
+        "certifications": [{"id": str(i), "name": c} for i, c in enumerate(lst(pr.get("Certifications")))],
+        "resumeUrl": applied.get("resume_url", ""), "source": applied.get("source", ""),
+        "from_resume": True,
+    }
+
+
 @app.get("/api/organization-jobpost/{job_id}/applicant/{candidate_email}/profile")
 async def get_applicant_full_profile(
     job_id: str,
@@ -4179,6 +4224,8 @@ async def get_applicant_full_profile(
         raise HTTPException(status_code=404, detail="This candidate has not applied to this job")
     prof = await user_data_collection.find_one({"user_email": candidate_email}) or {}
     profile = {k: v for k, v in prof.items() if k not in _PRIVATE_PROFILE_FIELDS}
+    if not prof:
+        profile = _profile_from_resume(applied)
     profile.setdefault("name", applied.get("name", ""))
     profile.setdefault("user_email", candidate_email)
     return {
@@ -4503,6 +4550,377 @@ Notes: {job_details.get('notes', '')}"""
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Error applying for job: {str(e)}"
         )
+
+
+# =====================================================================================
+# Application intake without a candidate account: Quick Apply + HR bulk add
+# =====================================================================================
+import re
+import secrets as _secrets
+import time as _time
+from collections import defaultdict as _defaultdict
+from fastapi import Request as _Request
+
+_RESUME_EXTS = {".pdf": "application/pdf",
+                ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
+MAX_RESUME_BYTES = 10 * 1024 * 1024
+MAX_BULK_FILES = 50
+BULK_SOURCES = {"linkedin": "LinkedIn", "naukri": "Naukri", "indeed": "Indeed", "referral": "Referral",
+                "email": "Email", "walk_in": "Walk-in", "other": "Other"}
+_PLACEHOLDER = "info not available in resume"
+
+
+class IntakeError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _resume_ext(filename: str, data: bytes) -> str:
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext not in _RESUME_EXTS:
+        if data[:4] == b"%PDF":
+            return ".pdf"
+        raise IntakeError("bad_type", "Only PDF or DOCX resumes are supported")
+    return ext
+
+
+async def _resume_text(data: bytes, filename: str) -> str:
+    from services.rag import extract_text_from_file
+    ext = _resume_ext(filename, data)
+    text = await asyncio.to_thread(extract_text_from_file, data, "resume" + ext)
+    if not text or text.startswith("Error") or len(text.strip()) < 30:
+        raise IntakeError("no_text", "Resume has no readable text (it may be a scanned image)")
+    return text
+
+
+async def _parse_resume_safe(text: str) -> dict:
+    """AI resume parsing; never blocks intake (empty dict on failure)."""
+    try:
+        return await asyncio.to_thread(ResumeParser().parse, text)
+    except Exception as e:
+        print(f"[intake] resume parse failed (continuing): {e}")
+        return {}
+
+
+async def _ai_evaluation_for(job: dict, parsed: dict, additional_details: str) -> str:
+    """Same comparator evaluation as the normal apply flow."""
+    if not parsed:
+        return ""
+    try:
+        jd_text = await asyncio.to_thread(_read_text_from_static_file_or_s3, static_dir, job.get("file_path", "")) or ""
+        if not jd_text:
+            jd_text = (f"Job Role: {job.get('role', 'Info not given')}\n"
+                       f"Company: {(job.get('company') or {}).get('name', 'Info not given')}\n"
+                       f"Location: {job.get('location', 'Info not given')}\nNotes: {job.get('notes', '')}")
+        org_email = (job.get("company") or {}).get("email")
+        org_data = await organization_data_collection.find_one({"email": org_email}) if org_email else None
+        employees_data = await asyncio.to_thread(_build_employees_data_from_org, static_dir, org_data)
+        info = {"additional_details": additional_details} if additional_details else {}
+        comparator = ComparatorAgent(employees_data=employees_data)
+        return await asyncio.to_thread(comparator.process, candidate_data=parsed,
+                                       job_description=jd_text, additional_info=info) or ""
+    except Exception as e:
+        print(f"[intake] AI evaluation failed (continuing): {e}")
+        return ""
+
+
+async def _job_for_intake(job_id: str, allow_ongoing: bool):
+    job = await open_jobs_collection.find_one({"job_id": job_id})
+    if job:
+        return job, open_jobs_collection
+    if allow_ongoing:
+        job = await ongoing_jobs_collection.find_one({"job_id": job_id})
+        if job:
+            return job, ongoing_jobs_collection
+    return None, None
+
+
+async def _intake_application(*, job_id: str, allow_ongoing: bool, name: str, email: str, phone: str,
+                              resume_bytes: bytes, filename: str, source: str, resume_text: str,
+                              parsed: Optional[dict] = None, additional_details: str = "",
+                              added_by: Optional[str] = None) -> dict:
+    """Create an application exactly like the normal apply flow (score + AI evaluation)."""
+    email = email.strip().lower()
+    if await job_applied_collection.find_one({"job_id": job_id, "email": email}, {"_id": 1}):
+        raise IntakeError("duplicate", "Already applied for this job")
+    job, coll = await _job_for_intake(job_id, allow_ongoing)
+    if not job:
+        raise IntakeError("job_closed", "This job is not accepting applications")
+    limit = job.get("applicant_limit")
+    if isinstance(limit, int) and limit > 0 and len(job.get("applied_candidates") or []) >= limit:
+        raise IntakeError("limit", "Applicant limit reached for this job (increase the limit in Job Posting)")
+
+    ext = _resume_ext(filename, resume_bytes)
+    try:
+        resume_url = await asyncio.to_thread(upload_bytes_to_s3, resume_bytes, "uploads", ext, _RESUME_EXTS[ext])
+    except Exception as e:
+        print(f"[intake] resume upload failed: {e}")
+        raise IntakeError("storage", "Could not store the resume file. Please try again.")
+
+    if parsed is None:
+        parsed = await _parse_resume_safe(resume_text)
+    ai_evaluation = await _ai_evaluation_for(job, parsed, additional_details)
+    combined = (additional_details + "\n\n--- AI Evaluation ---\n" + ai_evaluation).strip() if additional_details else ai_evaluation
+
+    async with _intake_lock:
+        return await _intake_commit(job_id=job_id, allow_ongoing=allow_ongoing, name=name, email=email, phone=phone,
+                                    resume_url=resume_url, combined=combined, source=source, parsed=parsed,
+                                    added_by=added_by)
+
+
+_intake_lock = asyncio.Lock()
+
+
+async def _intake_commit(*, job_id, allow_ongoing, name, email, phone, resume_url, combined, source, parsed, added_by):
+    """Duplicate/limit re-check + write, serialized so two copies of one person can never both be added."""
+    if await job_applied_collection.find_one({"job_id": job_id, "email": email}, {"_id": 1}):
+        raise IntakeError("duplicate", "Already applied for this job")
+    job, coll = await _job_for_intake(job_id, allow_ongoing)
+    if not job:
+        raise IntakeError("job_closed", "This job is not accepting applications")
+    limit = job.get("applicant_limit")
+    if isinstance(limit, int) and limit > 0 and len(job.get("applied_candidates") or []) >= limit:
+        raise IntakeError("limit", "Applicant limit reached for this job (increase the limit in Job Posting)")
+    now = datetime.utcnow()
+    track_token = _secrets.token_urlsafe(18)
+    candidate_entry = {"name": name, "email": email, "resume_url": resume_url,
+                       "additional_details": combined or "", "source": source}
+    res = await coll.update_one({"job_id": job_id}, {"$push": {"applied_candidates": candidate_entry}})
+    if res.modified_count == 0:
+        raise IntakeError("job_closed", "This job is not accepting applications")
+    doc = {
+        "job_id": job_id, "name": name, "email": email, "phone": phone or "", "resume_url": resume_url,
+        "status": "applied", "additional_details": combined or "", "applied_at": now,
+        "source": source, "track_token": track_token, "parsed_resume_data": parsed or {},
+    }
+    if added_by:
+        doc["added_by"] = added_by
+    try:
+        await job_applied_collection.insert_one(doc)
+    except Exception:
+        await coll.update_one({"job_id": job_id}, {"$pull": {"applied_candidates": {"email": email, "source": source}}})
+        raise
+    return doc
+
+
+def _client_ip(request: _Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    # rightmost entry is the one added by our own proxy (nginx); earlier entries can be faked
+    return (fwd.split(",")[-1].strip() if fwd else (request.client.host if request.client else "")) or "unknown"
+
+
+_quick_apply_hits = _defaultdict(list)
+QUICK_APPLY_PER_HOUR = int(os.getenv("QUICK_APPLY_PER_HOUR", "10"))
+
+
+def _rate_limited(ip: str) -> bool:
+    now = _time.time()
+    hits = [t for t in _quick_apply_hits[ip] if now - t < 3600]
+    _quick_apply_hits[ip] = hits
+    if len(hits) >= QUICK_APPLY_PER_HOUR:
+        return True
+    hits.append(now)
+    return False
+
+
+@app.post("/api/public/jobs/{job_id}/quick-apply")
+async def quick_apply(
+    job_id: str,
+    request: _Request,
+    name: str = Form(...),
+    email: str = Form(...),
+    phone: str = Form(...),
+    additional_details: str = Form(""),
+    resume: UploadFile = File(...),
+):
+    """Apply without an account: name, email, phone and resume."""
+    from services.contact_extract import is_valid_email, _normalize_phone
+    name = " ".join((name or "").split())[:80]
+    email_n = (email or "").strip().lower()
+    if len(name) < 2:
+        raise HTTPException(status_code=400, detail="Please enter your full name")
+    if not is_valid_email(email_n):
+        raise HTTPException(status_code=400, detail="Please enter a valid email address")
+    digits = re.sub(r"\D", "", phone or "")
+    phone_n = _normalize_phone(phone or "") or (("+" + digits) if 8 <= len(digits) <= 15 else None)
+    if not phone_n:
+        raise HTTPException(status_code=400, detail="Please enter a valid phone number")
+    if _rate_limited(_client_ip(request)):
+        raise HTTPException(status_code=429, detail="Too many applications from this network. Please try again later.")
+
+    data = await resume.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Please attach your resume")
+    if len(data) > MAX_RESUME_BYTES:
+        raise HTTPException(status_code=413, detail="Resume is too large (max 10 MB)")
+    try:
+        text = await _resume_text(data, resume.filename or "")
+        doc = await _intake_application(
+            job_id=job_id, allow_ongoing=False, name=name, email=email_n, phone=phone_n,
+            resume_bytes=data, filename=resume.filename or "", source="quick_apply", resume_text=text,
+            additional_details=(additional_details or "").strip()[:2000],
+        )
+    except IntakeError as e:
+        code = {"duplicate": 409, "job_closed": 404, "limit": 400}.get(e.code, 400)
+        detail = ("You have already applied for this job with this email." if e.code == "duplicate" else e.message)
+        if e.code == "limit":
+            detail = "Applicant intake limit reached for this job. Please contact the HR team."
+        raise HTTPException(status_code=code, detail=detail)
+
+    track_url = _track_url(doc["track_token"])
+    await _notify_candidate_for_job(job_id, email_n, "application_received", name=name)
+    return {"success": True, "message": "Application submitted", "track_url": track_url}
+
+
+@app.get("/api/public/applications/{track_token}")
+async def track_application(track_token: str):
+    """Candidate status page without login (secret link from the candidate's emails)."""
+    if not track_token or len(track_token) < 16:
+        raise HTTPException(status_code=404, detail="Application not found")
+    applied = await job_applied_collection.find_one({"track_token": track_token})
+    if not applied:
+        raise HTTPException(status_code=404, detail="Application not found")
+    job = await _find_job_any_state(applied["job_id"]) or {}
+    invites = []
+    async for inv in interview_webhook_collection.find(
+        {"job_id": applied["job_id"], "applicantEmail": applied["email"]},
+        {"_id": 0, "round": 1, "status": 1, "is_ai_interview": 1, "location_type": 1, "selected_date": 1,
+         "selected_time": 1, "meeting_link": 1, "location": 1, "interview_link": 1, "created_at": 1},
+    ).sort("created_at", 1):
+        invites.append(inv)
+    return {
+        "success": True,
+        "application": {
+            "name": applied.get("name", ""),
+            "job_id": applied["job_id"],
+            "role": job.get("role", ""),
+            "company": {"name": (job.get("company") or {}).get("name", "")},
+            "location": job.get("location", ""),
+            "job_type": job.get("job_type", ""),
+            "status": applied.get("status", "applied"),
+            "applied_at": applied.get("applied_at"),
+            "rounds": _candidate_round_timeline(applied, invites),
+        },
+    }
+
+
+# ------------------------------- HR bulk add ----------------------------------------
+
+bulk_imports_collection = db["bulk_imports"]
+
+
+def _clean_parsed_name(parsed: dict, text: str = "") -> str:
+    """AI-read name, accepted only if it really appears in the resume (no invented names)."""
+    n = " ".join(str((parsed or {}).get("Name") or "").split())
+    if not n or n.lower() == _PLACEHOLDER or "@" in n or len(n) > 80:
+        return ""
+    squash = lambda x: re.sub(r"[^a-z]", "", x.lower())
+    if text and squash(n) not in squash(text):
+        return ""
+    return n
+
+
+async def _bulk_process_one(batch_id: str, idx: int, filename: str, data: bytes, job_id: str,
+                            source: str, added_by: str) -> None:
+    from services.contact_extract import extract_contacts, guess_name
+    result = {"file": filename, "status": "failed", "reason": "", "name": "", "email": "", "phone": ""}
+    try:
+        text = await _resume_text(data, filename)
+        parsed = await _parse_resume_safe(text)
+        ai_email = parsed.get("Email") if isinstance(parsed.get("Email"), str) else ""
+        ai_phone = parsed.get("Number") if isinstance(parsed.get("Number"), str) else ""
+        contacts = await asyncio.to_thread(extract_contacts, text, data, filename, ai_email, ai_phone)
+        if not contacts["email"]:
+            raise IntakeError("no_email", "No email address found in the resume")
+        name = _clean_parsed_name(parsed, text) or guess_name(text, contacts["email"]) or contacts["email"].split("@")[0]
+        result.update(name=name, email=contacts["email"], phone=contacts.get("phone") or "")
+        await _intake_application(
+            job_id=job_id, allow_ongoing=True, name=name, email=contacts["email"], phone=contacts.get("phone") or "",
+            resume_bytes=data, filename=filename, source=source, resume_text=text, parsed=parsed, added_by=added_by,
+        )
+        result["status"] = "added"
+        if contacts.get("email_source") == "resume_text_uncertain":
+            result["reason"] = "Added - email looked unusual in the resume, please double-check"
+    except IntakeError as e:
+        result["status"] = "skipped" if e.code == "duplicate" else "failed"
+        result["reason"] = e.message
+    except Exception as e:
+        print(f"[bulk] {filename}: {e}")
+        result["reason"] = "Could not process this file"
+    await bulk_imports_collection.update_one(
+        {"batch_id": batch_id},
+        {"$set": {f"results.{idx}": result, "updated_at": datetime.utcnow()}, "$inc": {"done": 1}},
+    )
+
+
+async def _bulk_process(batch_id: str, items: list, job_id: str, source: str, added_by: str) -> None:
+    sem = asyncio.Semaphore(3)
+
+    async def run(idx, fname, data):
+        async with sem:
+            await _bulk_process_one(batch_id, idx, fname, data, job_id, source, added_by)
+
+    await asyncio.gather(*(run(i, f, d) for i, f, d in items))
+    await bulk_imports_collection.update_one(
+        {"batch_id": batch_id}, {"$set": {"status": "completed", "completed_at": datetime.utcnow()}})
+
+
+@app.post("/api/organization-jobpost/{job_id}/bulk-add")
+async def bulk_add_candidates(
+    job_id: str,
+    files: List[UploadFile] = File(...),
+    source: str = Form("other"),
+    current_user: dict = Depends(get_current_user),
+):
+    """HR drops resumes collected elsewhere; each one is read, scored and added to the job's flow."""
+    job = await _require_org_job(job_id, current_user)
+    if await closed_jobs_collection.find_one({"job_id": job_id}, {"_id": 1}):
+        raise HTTPException(status_code=400, detail="This job is closed. Reopen it to add candidates.")
+    if not files:
+        raise HTTPException(status_code=400, detail="Please add at least one resume")
+    if len(files) > MAX_BULK_FILES:
+        raise HTTPException(status_code=400, detail=f"Please upload at most {MAX_BULK_FILES} resumes at a time")
+    source = source if source in BULK_SOURCES else "other"
+
+    batch_id = str(uuid.uuid4())
+    results, items = [], []
+    for f in files:
+        data = await f.read()
+        fname = (f.filename or "resume")[:200]
+        r = {"file": fname, "status": "pending", "reason": "", "name": "", "email": "", "phone": ""}
+        ext = os.path.splitext(fname)[1].lower()
+        if not data:
+            r.update(status="failed", reason="Empty file")
+        elif len(data) > MAX_RESUME_BYTES:
+            r.update(status="failed", reason="File is larger than 10 MB")
+        elif ext not in _RESUME_EXTS and data[:4] != b"%PDF":
+            r.update(status="failed", reason="Only PDF or DOCX resumes are supported")
+        else:
+            items.append((len(results), fname, data))
+        results.append(r)
+
+    await bulk_imports_collection.insert_one({
+        "batch_id": batch_id, "job_id": job_id, "org_email": get_org_email(current_user),
+        "created_by": current_user.get("email"), "source": source, "status": "processing" if items else "completed",
+        "total": len(results), "done": len(results) - len(items), "results": results, "created_at": datetime.utcnow(),
+    })
+    if items:
+        asyncio.create_task(_bulk_process(batch_id, items, job_id, source, current_user.get("email", "")))
+    return {"success": True, "batch_id": batch_id, "total": len(results), "queued": len(items)}
+
+
+@app.get("/api/organization-jobpost/{job_id}/bulk-add/{batch_id}")
+async def bulk_add_status(job_id: str, batch_id: str, current_user: dict = Depends(get_current_user)):
+    await _require_org_job(job_id, current_user)
+    batch = await bulk_imports_collection.find_one({"batch_id": batch_id, "job_id": job_id}, {"_id": 0})
+    if not batch:
+        raise HTTPException(status_code=404, detail="Upload not found")
+    counts = {k: sum(1 for r in batch["results"] if r["status"] == k) for k in ("added", "skipped", "failed", "pending")}
+    return {"success": True, "status": batch["status"], "total": batch["total"], "done": batch["done"],
+            "counts": counts, "results": batch["results"]}
+
 
 
 @app.get("/api/jobs")
@@ -7293,13 +7711,20 @@ async def _notify_candidate_for_job(job_id: str, email: str, event: str, round_n
     """Email the candidate about a status change (background, never fails the request)."""
     from services.candidate_notifications import notify_candidate_background
     job = await _find_job_any_state(job_id) or {}
+    applied = await job_applied_collection.find_one({"job_id": job_id, "email": email}, {"name": 1, "track_token": 1})
     if not name:
-        applied = await job_applied_collection.find_one({"job_id": job_id, "email": email}, {"name": 1})
         name = (applied or {}).get("name", "")
     notify_candidate_background(
         email, event, name=name, role=job.get("role", ""),
         company=(job.get("company") or {}).get("name", ""), round_name=round_name or "",
+        track_url=_track_url((applied or {}).get("track_token")),
     )
+
+
+def _track_url(token: Optional[str]) -> str:
+    if not token:
+        return ""
+    return f"{get_frontend_base_url().rstrip('/')}/track/{token}"
 
 
 async def _find_job_any_state(job_id: str) -> Optional[dict]:

@@ -12,6 +12,14 @@ from services.email_service import send_mail
 
 # event -> (subject, headline, body paragraph, accent colour)
 _EVENTS = {
+    "application_received": (
+        "We received your application for {role} at {company}",
+        "Application received",
+        "Thank you for applying for the <b>{role}</b> role at {company}. "
+        "Our team will review your profile and you will get every update by email. "
+        "You can check your application status any time using the button below.",
+        "#2563eb",
+    ),
     "shortlisted": (
         "You're shortlisted for {role} at {company}",
         "You've been shortlisted",
@@ -65,7 +73,7 @@ _EVENTS = {
 }
 
 
-def _render(event: str, name: str, role: str, company: str, round_name: str) -> Optional[tuple]:
+def _render(event: str, name: str, role: str, company: str, round_name: str, track_url: str = "") -> Optional[tuple]:
     if event not in _EVENTS:
         return None
     subj_t, head_t, body_t, color = _EVENTS[event]
@@ -81,11 +89,13 @@ def _render(event: str, name: str, role: str, company: str, round_name: str) -> 
     headline = head_t.format(**safe)
     body = body_t.format(**safe)
     frontend = (os.getenv("FRONTEND_PUBLIC_URL") or os.getenv("FRONTEND_URL") or "").rstrip("/")
+    link = track_url or (f"{frontend}/jobs" if frontend else "")
+    link_label = "Track your application" if track_url else "View your applications"
     link_html = (
-        f'<p style="margin:24px 0 0"><a href="{html.escape(frontend)}/jobs" '
+        f'<p style="margin:24px 0 0"><a href="{html.escape(link)}" '
         f'style="background:{color};color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600;display:inline-block">'
-        f"View your applications</a></p>"
-        if frontend else ""
+        f"{link_label}</a></p>"
+        if link else ""
     )
     html_body = f"""<!DOCTYPE html><html><body style="margin:0;background:#f1f5f9;font-family:Arial,Helvetica,sans-serif;color:#1e293b">
 <table width="100%" cellpadding="0" cellspacing="0" style="padding:24px 12px"><tr><td align="center">
@@ -102,6 +112,7 @@ def _render(event: str, name: str, role: str, company: str, round_name: str) -> 
     text = (
         f"Hi {name or 'there'},\n\n"
         + html.unescape(body.replace("<b>", "").replace("</b>", ""))
+        + (f"\n\n{link_label}: {link}" if link else "")
         + f"\n\nBest regards,\n{company or 'The'} Hiring Team"
     )
     return subject, text, html_body
@@ -130,10 +141,11 @@ async def notify_candidate(
     role: str = "",
     company: str = "",
     round_name: str = "",
+    track_url: str = "",
 ) -> bool:
     """Send a status update email to the candidate. Never raises."""
     try:
-        rendered = _render(event, name, role, company, round_name)
+        rendered = _render(event, name, role, company, round_name, track_url)
         if not rendered or not to_email:
             return False
         subject, text, html_body = rendered
