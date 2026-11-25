@@ -40,6 +40,15 @@ for p in _CANDIDATE_PATHS:
 
 try:
     from ultralytics import YOLO
+    # Privacy: stop Ultralytics from sending usage analytics (Google Analytics) from our server
+    try:
+        from ultralytics.utils import SETTINGS as _YOLO_SETTINGS
+        _YOLO_SETTINGS.update({"sync": False})
+        from ultralytics.utils import events as _yolo_events
+        if hasattr(_yolo_events, "events"):
+            _yolo_events.events.enabled = False
+    except Exception:
+        pass
     YOLO_AVAILABLE = True
 except ImportError:
     YOLO_AVAILABLE = False

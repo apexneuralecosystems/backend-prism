@@ -1,85 +1,115 @@
 import requests
 from datetime import datetime, timedelta
 import pytz
-from typing import List, Tuple, Dict, Any
+from typing import Optional, List, Tuple, Dict, Any
 
-def fetch_calendar_busy_periods(ics_url: str) -> List[Tuple[datetime, datetime]]:
+def _parse_ics_dt(value: str, params: str, ist):
+    """Parse an ICS DTSTART/DTEND value. Returns (datetime_in_IST, is_all_day)."""
+    import pytz as _pytz
+    value = value.strip()
+    if "VALUE=DATE" in params.upper() or (len(value) == 8 and value.isdigit()):
+        d = datetime.strptime(value[:8], "%Y%m%d")
+        return ist.localize(d), True
+    if value.endswith("Z"):
+        return datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=_pytz.utc).astimezone(ist), False
+    naive = datetime.strptime(value[:15], "%Y%m%dT%H%M%S")
+    tz = ist
+    for part in params.split(";"):
+        if part.upper().startswith("TZID="):
+            try:
+                tz = _pytz.timezone(part.split("=", 1)[1].strip('"'))
+            except Exception:
+                tz = ist
+    # localize() (not replace(tzinfo=...)) so the UTC offset is correct (+05:30, not +05:53)
+    return tz.localize(naive).astimezone(ist), False
+
+
+def fetch_calendar_busy_periods(ics_url: str) -> Optional[List[Tuple[datetime, datetime]]]:
     """
-    Fetch and parse ICS calendar data to get busy periods
-    
-    Args:
-        ics_url: URL to the ICS calendar file
-        
-    Returns:
-        List of tuples (start_time, end_time) in IST timezone
+    READ-ONLY: download an ICS calendar and return busy periods (IST).
+
+    Returns None if the calendar could not be read; callers must then treat that person as
+    NOT available (never book over a calendar we could not check).
+    Handles all-day events (leave / out of office) and repeating events (RRULE + EXDATE).
     """
-    try:
-        ics_data = requests.get(ics_url, timeout=10).text
-    except Exception as e:
-        print(f"❌ Error fetching calendar from {ics_url}: {e}")
-        return []
-
-    events = []
-    event = {}
-    current_field = None
-
-    for line in ics_data.splitlines():
-        # Handle line continuations
-        if line.startswith((' ', '\t')) and current_field:
-            event[current_field] = event.get(current_field, '') + line.strip()
-            continue
-
-        line = line.strip()
-
-        if line == "BEGIN:VEVENT":
-            event = {}
-            current_field = None
-        elif line.startswith("DTSTART"):
-            event["start"] = line.split(":", 1)[1] if ":" in line else ""
-            current_field = "start"
-        elif line.startswith("DTEND"):
-            event["end"] = line.split(":", 1)[1] if ":" in line else ""
-            current_field = "end"
-        elif line.startswith("SUMMARY"):
-            event["summary"] = line.split(":", 1)[1] if ":" in line else "Event"
-            current_field = "summary"
-        elif line == "END:VEVENT":
-            if event and event.get("start") and event.get("end"):
-                events.append(event)
-            current_field = None
-        else:
-            current_field = None
-
-    utc = pytz.utc
+    from dateutil.rrule import rrulestr
     ist = pytz.timezone("Asia/Kolkata")
+    url = (ics_url or "").strip()
+    if url.lower().startswith("webcal://"):
+        url = "https://" + url[len("webcal://"):]
+    try:
+        resp = requests.get(url, timeout=10)
+        resp.raise_for_status()
+        ics_data = resp.text
+    except Exception as e:
+        print(f"[calendar] Could not read calendar {url[:60]}...: {e}")
+        return None
+    if "BEGIN:VCALENDAR" not in ics_data:
+        print(f"[calendar] Not a calendar (ICS) link: {url[:60]}...")
+        return None
 
-    busy_periods = []
+    # unfold continuation lines
+    lines: List[str] = []
+    for raw in ics_data.splitlines():
+        if raw.startswith((" ", "\t")) and lines:
+            lines[-1] += raw[1:]
+        else:
+            lines.append(raw.rstrip("\r"))
+
+    events, ev = [], None
+    for line in lines:
+        if line == "BEGIN:VEVENT":
+            ev = {"exdates": []}
+        elif line == "END:VEVENT":
+            if ev and ev.get("start"):
+                events.append(ev)
+            ev = None
+        elif ev is not None and ":" in line:
+            key, value = line.split(":", 1)
+            name, _, params = key.partition(";")
+            name = name.upper()
+            if name in ("DTSTART", "DTEND"):
+                ev[name] = (value, params)
+                ev["start" if name == "DTSTART" else "end"] = True
+            elif name == "RRULE":
+                ev["rrule"] = value
+            elif name == "EXDATE":
+                for v in value.split(","):
+                    ev["exdates"].append((v, params))
+            elif name == "STATUS":
+                ev["status"] = value.upper()
+            elif name == "TRANSP":
+                ev["transp"] = value.upper()
+
+    now = datetime.now(ist)
+    window_start, window_end = now - timedelta(days=1), now + timedelta(days=45)
+    busy: List[Tuple[datetime, datetime]] = []
     for e in events:
         try:
-            start_str = e.get("start", "")
-            end_str = e.get("end", "")
-
-            if not start_str or not end_str:
-                continue
-
-            # Handle UTC format (ends with Z)
-            if start_str.endswith("Z"):
-                start = datetime.strptime(start_str, "%Y%m%dT%H%M%SZ").replace(tzinfo=utc).astimezone(ist)
-                end = datetime.strptime(end_str, "%Y%m%dT%H%M%SZ").replace(tzinfo=utc).astimezone(ist)
-            elif "T" in start_str:
-                # Local time format
-                start = datetime.strptime(start_str, "%Y%m%dT%H%M%S").replace(tzinfo=ist)
-                end = datetime.strptime(end_str, "%Y%m%dT%H%M%S").replace(tzinfo=ist)
+            if e.get("status") == "CANCELLED" or e.get("transp") == "TRANSPARENT":
+                continue  # cancelled, or marked "free" in the calendar
+            start, all_day = _parse_ics_dt(*e["DTSTART"], ist)
+            if "DTEND" in e:
+                end, _ = _parse_ics_dt(*e["DTEND"], ist)
             else:
-                # All-day event, skip
-                continue
-
-            busy_periods.append((start, end))
+                end = start + (timedelta(days=1) if all_day else timedelta(minutes=30))
+            duration = max(end - start, timedelta(minutes=1))
+            if e.get("rrule"):
+                ex = set()
+                for v, prm in e["exdates"]:
+                    try:
+                        ex.add(_parse_ics_dt(v, prm, ist)[0])
+                    except Exception:
+                        pass
+                rule = rrulestr(e["rrule"], dtstart=start)
+                for occ in rule.between(window_start - duration, window_end, inc=True):
+                    if occ not in ex:
+                        busy.append((occ, occ + duration))
+            elif end >= window_start and start <= window_end:
+                busy.append((start, end))
         except Exception as ex:
-            print(f"⚠️ Error parsing event: {ex}")
-            continue
-
-    return busy_periods
+            print(f"[calendar] Skipping unreadable calendar event: {ex}")
+    return busy
 
 
 def is_slot_busy(slot_start: datetime, slot_end: datetime, busy_list: List[Tuple[datetime, datetime]]) -> bool:
@@ -123,7 +153,12 @@ def get_group_free_slots(calendar_links: List[str], days: int = 5) -> Dict[str, 
     # Fetch busy periods for each calendar
     all_busy_periods = {}
     for link in calendar_links:
-        all_busy_periods[link] = fetch_calendar_busy_periods(link)
+        periods = fetch_calendar_busy_periods(link)
+        if periods is None:
+            continue  # calendar could not be read -> this person is not offered as available
+        all_busy_periods[link] = periods
+    if not all_busy_periods:
+        return {}
     
     # Get next N working days
     def next_working_days(n: int) -> List[datetime]:
@@ -235,6 +270,8 @@ def find_free_team_members_at_time(
         
         # Fetch busy periods for this member
         busy_periods = fetch_calendar_busy_periods(calendar_link)
+        if busy_periods is None:
+            continue  # unreadable calendar -> never auto-assign this person
         
         # Check if member is free during the selected slot
         is_busy = is_slot_busy(selected_datetime, slot_end, busy_periods)

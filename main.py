@@ -89,7 +89,8 @@ else:
     load_dotenv()
 
 # Local test mode (no-op unless EMAIL_DRY_RUN / STORAGE_MODE=local are set)
-from services.test_mode import install_email_dry_run, local_storage, LOCAL_S3_DIR
+from services.test_mode import install_email_dry_run, local_storage, LOCAL_S3_DIR, install_network_guard
+install_network_guard()
 install_email_dry_run()
 
 # MongoDB Connection
@@ -4783,13 +4784,7 @@ async def track_application(track_token: str):
     if not applied:
         raise HTTPException(status_code=404, detail="Application not found")
     job = await _find_job_any_state(applied["job_id"]) or {}
-    invites = []
-    async for inv in interview_webhook_collection.find(
-        {"job_id": applied["job_id"], "applicantEmail": applied["email"]},
-        {"_id": 0, "round": 1, "status": 1, "is_ai_interview": 1, "location_type": 1, "selected_date": 1,
-         "selected_time": 1, "meeting_link": 1, "location": 1, "interview_link": 1, "created_at": 1},
-    ).sort("created_at", 1):
-        invites.append(inv)
+    invites = await _candidate_invites(applied["job_id"], applied["email"])
     return {
         "success": True,
         "application": {
@@ -4966,6 +4961,24 @@ async def get_all_open_jobs(current_user: dict = Depends(get_current_user)):
         )
 
 
+async def _candidate_invites(job_id: str, email: str) -> list:
+    """Interview invites for the candidate timeline, without rounds that already have feedback."""
+    invites = []
+    async for inv in interview_webhook_collection.find(
+        {"job_id": job_id, "applicantEmail": email},
+        {"_id": 0, "webhook_id": 1, "round": 1, "status": 1, "is_ai_interview": 1, "location_type": 1, "selected_date": 1,
+         "selected_time": 1, "meeting_link": 1, "location": 1, "interview_link": 1, "created_at": 1},
+    ).sort("created_at", 1):
+        invites.append(inv)
+    ids = [i.get("webhook_id") for i in invites if i.get("status") == "submitted" and i.get("webhook_id")]
+    if ids:
+        done = set()
+        async for fb in interview_feedback_collection.find({"webhook_id": {"$in": ids}, "status": "submitted"}, {"webhook_id": 1}):
+            done.add(fb["webhook_id"])
+        invites = [i for i in invites if i.get("webhook_id") not in done]
+    return invites
+
+
 _CANDIDATE_HIDDEN_JOB_FIELDS = ("applied_candidates", "ai_interview_settings", "created_by", "linkedin_post", "salesforce")
 
 
@@ -5019,6 +5032,7 @@ def _candidate_round_timeline(applied: dict, invites: list) -> list:
         if st == "submitted":
             entry["meeting_link"] = inv.get("meeting_link") or ""
             entry["location"] = inv.get("location") or ""
+        entry.pop("webhook_id", None)
         if is_ai and inv.get("interview_link"):
             entry["interview_link"] = inv.get("interview_link")
         rounds.append(entry)
@@ -5062,13 +5076,7 @@ async def get_user_applied_jobs(current_user: dict = Depends(get_current_user)):
                     job_details["job_status"] = collection_name
                     break
 
-            invites = []
-            async for inv in interview_webhook_collection.find(
-                {"job_id": job_id, "applicantEmail": current_user["email"]},
-                {"_id": 0, "round": 1, "status": 1, "is_ai_interview": 1, "location_type": 1, "selected_date": 1,
-                 "selected_time": 1, "meeting_link": 1, "location": 1, "interview_link": 1, "created_at": 1},
-            ).sort("created_at", 1):
-                invites.append(inv)
+            invites = await _candidate_invites(job_id, current_user["email"])
             rounds = _candidate_round_timeline(applied_job, invites)
 
             if job_details:
@@ -5584,6 +5592,12 @@ async def send_interview_form(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only organizations can access this endpoint"
             )
+
+        # The job must belong to the caller's company and the candidate must have applied to it
+        await _require_org_job(request.job_id, current_user)
+        if not await job_applied_collection.find_one({"job_id": request.job_id, "email": request.applicantEmail}, {"_id": 1}):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This candidate has not applied to this job")
+        request.orgEmail = get_org_email(current_user)
         
         # Get organization owner (for credits)
         org_email = get_org_email(current_user)
@@ -6508,6 +6522,13 @@ async def submit_interview_feedback(request: InterviewFeedbackRequest):
                         }
                     )
         
+        # This round is finished: its invite must no longer show as "upcoming"
+        if feedback_record.get("webhook_id"):
+            await interview_webhook_collection.update_one(
+                {"webhook_id": feedback_record["webhook_id"]},
+                {"$set": {"status": "completed", "completed_at": datetime.utcnow(),
+                          "outcome": request.interview_outcome if request.candidate_attended == "yes" else request.candidate_attended}})
+
         # Tell the candidate what happened in this round
         if request.candidate_attended == "no":
             _event = "no_show"
@@ -6624,6 +6645,12 @@ async def send_offer_letter(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only organizations can access this endpoint"
             )
+
+        # The job must belong to the caller's company and the candidate must have applied to it
+        await _require_org_job(job_id, current_user)
+        if not await job_applied_collection.find_one({"job_id": job_id, "email": applicantEmail}, {"_id": 1}):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This candidate has not applied to this job")
+        orgEmail = get_org_email(current_user)
         
         # Save offer letter to S3 only
         file_ext = os.path.splitext(offer_letter.filename)[1] or ""
@@ -6906,6 +6933,13 @@ async def send_offer_letter_auto(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only organizations can access this endpoint"
             )
+
+        # The job must belong to the caller's company and the candidate must have applied to it
+        await _require_org_job(request.job_id, current_user)
+        if not await job_applied_collection.find_one({"job_id": request.job_id, "email": request.applicantEmail}, {"_id": 1}):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This candidate has not applied to this job")
+        if hasattr(request, "orgEmail"):
+            request.orgEmail = get_org_email(current_user)
 
         # Resolve template path: env OFFER_LETTER_TEMPLATE_PATH, else repo root, else backend/static/templates
         template_path = None

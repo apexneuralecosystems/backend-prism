@@ -44,3 +44,4 @@ outbox/
 local_s3/
 .venv/
 .env
+blocked_network.log

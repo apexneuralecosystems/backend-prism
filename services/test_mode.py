@@ -117,3 +117,37 @@ class FakeS3Client:
     def generate_presigned_url(self, ClientMethod, Params=None, ExpiresIn=3600, **kwargs):
         backend = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
         return f"{backend}/local-s3/{(Params or {}).get('Key', '')}"
+
+
+# ---------------------------------------------------------------------------
+# SAFE_TEST_MODE=1 -> hard network lock: only this machine can be contacted.
+# Google (Calendar/Meet), LinkedIn, Salesforce, OpenAI, SMTP, S3 ... are all blocked,
+# and every blocked attempt is logged to ./blocked_network.log for review.
+# ---------------------------------------------------------------------------
+BLOCKED_LOG = _BACKEND_DIR / "blocked_network.log"
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+
+
+def safe_test_mode() -> bool:
+    return os.getenv("SAFE_TEST_MODE", "").strip().lower() in ("1", "true", "yes")
+
+
+def install_network_guard():
+    if not safe_test_mode():
+        return
+    import socket
+    import traceback
+    real_getaddrinfo = socket.getaddrinfo
+
+    def guarded_getaddrinfo(host, *args, **kwargs):
+        h = host.decode() if isinstance(host, bytes) else str(host)
+        if h in _LOCAL_HOSTS or h.startswith("127."):
+            return real_getaddrinfo(host, *args, **kwargs)
+        caller = "".join(traceback.format_stack(limit=8)[:-1]).strip().splitlines()
+        where = next((l.strip() for l in reversed(caller) if "backend-prism" in l and "test_mode" not in l), "")
+        with open(BLOCKED_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} BLOCKED {h} :: {where}\n")
+        raise OSError(f"SAFE_TEST_MODE: network access to {h} is blocked")
+
+    socket.getaddrinfo = guarded_getaddrinfo
+    print("🔒 SAFE_TEST_MODE is ON: all non-local network access is blocked and logged")
