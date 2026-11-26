@@ -4457,11 +4457,12 @@ async def apply_for_job(
         except ValueError as e:
             print(f"❌ [APPLY] Resume parse error: {e}")
             msg = str(e)
-            if any(k in msg for k in ("OpenAI request failed", "call limit", "OPENAI_API_KEY", "429", "insufficient_quota", "timed out")):
+            from services.ai_health import is_ai_unavailable
+            if is_ai_unavailable(msg):
                 # Our AI service is down/busy - don't blame the candidate's resume
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Our system is busy right now. Please try applying again in a few minutes."
+                    detail=AI_BUSY_MESSAGE
                 )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -4603,11 +4604,19 @@ async def _resume_text(data: bytes, filename: str) -> str:
     return text
 
 
+AI_BUSY_MESSAGE = "Our system is busy right now. Please try again after some time."
+
+
 async def _parse_resume_safe(text: str) -> dict:
-    """AI resume parsing; never blocks intake (empty dict on failure)."""
+    """AI resume parsing. If the AI service itself is down (no credits / key / outage) the application
+    is NOT accepted half-done: the caller gets IntakeError('ai_unavailable') and the admin is alerted."""
+    from services.ai_health import is_ai_unavailable
     try:
         return await asyncio.to_thread(ResumeParser().parse, text)
     except Exception as e:
+        if is_ai_unavailable(e):
+            print(f"[intake] AI unavailable: {str(e)[:200]}")
+            raise IntakeError("ai_unavailable", AI_BUSY_MESSAGE)
         print(f"[intake] resume parse failed (continuing): {e}")
         return {}
 
@@ -4771,7 +4780,7 @@ async def quick_apply(
             additional_details=(additional_details or "").strip()[:2000],
         )
     except IntakeError as e:
-        code = {"duplicate": 409, "job_closed": 404, "limit": 400}.get(e.code, 400)
+        code = {"duplicate": 409, "job_closed": 404, "limit": 400, "ai_unavailable": 503}.get(e.code, 400)
         detail = ("You have already applied for this job with this email." if e.code == "duplicate" else e.message)
         if e.code == "limit":
             detail = "Applicant intake limit reached for this job. Please contact the HR team."
@@ -4847,7 +4856,8 @@ async def _bulk_process_one(batch_id: str, idx: int, filename: str, data: bytes,
             result["reason"] = "Added - email looked unusual in the resume, please double-check"
     except IntakeError as e:
         result["status"] = "skipped" if e.code == "duplicate" else "failed"
-        result["reason"] = e.message
+        result["reason"] = ("AI is not available right now (OpenAI credits/key). Please upload this resume again later."
+                            if e.code == "ai_unavailable" else e.message)
     except Exception as e:
         print(f"[bulk] {filename}: {e}")
         result["reason"] = "Could not process this file"

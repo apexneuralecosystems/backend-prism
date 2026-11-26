@@ -243,6 +243,11 @@ async def create_call(api_key: str, sdp_offer: str, session_config: Dict[str, An
     if resp.status_code >= 400:
         detail = resp.text[:500]
         logger.error("OpenAI /realtime/calls failed: %s %s", resp.status_code, detail)
+        try:
+            from services.ai_health import report_ai_failure
+            report_ai_failure(f"error code: {resp.status_code} {detail}", "AI voice interview")
+        except Exception:
+            pass
         raise RealtimeCallError(f"Voice service error ({resp.status_code})", 502)
     location = resp.headers.get("Location") or resp.headers.get("location") or ""
     call_id = location.rstrip("/").split("/")[-1] if location else None

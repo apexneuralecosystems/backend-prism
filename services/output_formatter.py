@@ -66,7 +66,7 @@ def _call_budget_check(label: str) -> None:
     cap = os.getenv("OPENAI_MAX_CALLS", "").strip()
     with _call_lock:
         if cap and _calls_made >= int(cap):
-            raise AgentError(f"OpenAI call limit reached ({cap}); call blocked")
+            raise AgentError(f"OpenAI call limit reached ({cap}); call blocked")  # test-only cap, no alert
         _calls_made += 1
         n = _calls_made
     try:
@@ -83,10 +83,20 @@ def _max_retries() -> int:
     return 0 if os.getenv("OPENAI_MAX_CALLS", "").strip() else 2
 
 
+def _report_ai(err, where: str) -> None:
+    """Tell ai_health about an AI failure (sends the admin alert when AI is down)."""
+    try:
+        from services.ai_health import report_ai_failure
+        report_ai_failure(err, where)
+    except Exception:
+        pass
+
+
 def get_openai_client():
     """Sync OpenAI client (created lazily so importing an agent never needs a key)."""
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
+        _report_ai("OPENAI_API_KEY is not set", "AI agent")
         raise AgentError("OPENAI_API_KEY is not set")
     from openai import OpenAI
 
@@ -96,6 +106,7 @@ def get_openai_client():
 def get_async_openai_client():
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
+        _report_ai("OPENAI_API_KEY is not set", "AI agent")
         raise AgentError("OPENAI_API_KEY is not set")
     from openai import AsyncOpenAI
 
@@ -331,6 +342,7 @@ def _call_once_sync(
         raise
     except Exception as exc:  # noqa: BLE001 - openai raises many error types
         if not _is_response_format_unsupported(exc):
+            _report_ai(f"OpenAI request failed: {exc}", schema_name)
             raise AgentError(f"OpenAI request failed: {exc}") from exc
         try:
             _call_budget_check(schema_name)
@@ -340,6 +352,7 @@ def _call_once_sync(
                 **base,
             )
         except Exception as exc2:  # noqa: BLE001
+            _report_ai(f"OpenAI request failed: {exc2}", schema_name)
             raise AgentError(f"OpenAI request failed: {exc2}") from exc2
     return parse_llm_json(_extract_content(response))
 
@@ -368,6 +381,7 @@ async def _call_once_async(
         raise
     except Exception as exc:  # noqa: BLE001
         if not _is_response_format_unsupported(exc):
+            _report_ai(f"OpenAI request failed: {exc}", schema_name)
             raise AgentError(f"OpenAI request failed: {exc}") from exc
         try:
             _call_budget_check(schema_name)
@@ -377,6 +391,7 @@ async def _call_once_async(
                 **base,
             )
         except Exception as exc2:  # noqa: BLE001
+            _report_ai(f"OpenAI request failed: {exc2}", schema_name)
             raise AgentError(f"OpenAI request failed: {exc2}") from exc2
     return parse_llm_json(_extract_content(response))
 
