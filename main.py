@@ -7,6 +7,7 @@ from pydantic import BaseModel, EmailStr, Field, AliasChoices
 from typing import Optional, Dict, Any, Literal, List, Tuple
 import os
 import asyncio
+from pymongo import ReturnDocument
 import json
 import base64
 import shutil
@@ -1827,6 +1828,7 @@ async def post_job_to_linkedin(
         f"Role: {role}",
         f"Company: {company_name}",
         f"Location: {location}",
+        *([f"Work mode: {work_mode_label(job)}"] if work_mode_label(job) else []),
         f"Type: {job_type.replace('_', ' ').title()}",
         f"Openings: {openings}",
     ]
@@ -2057,12 +2059,13 @@ async def _build_job_integration_payload(job_id: str, job: Dict[str, Any]) -> Di
         applied_candidates_payload.append(candidate_entry)
 
     # Build job payload
-    min_pkg = job.get("min_package") or 0
-    max_pkg = job.get("max_package") or 0
+    min_pkg = job.get("job_package_lpa_min") or job.get("min_package") or 0
+    max_pkg = job.get("job_package_lpa_max") or job.get("max_package") or 0
     if min_pkg or max_pkg:
-        package_str = f"{min_pkg}-{max_pkg}"
+        package_str = f"{min_pkg}-{max_pkg} LPA" if min_pkg != max_pkg else f"{max_pkg} LPA"
     else:
-        package_str = str(job.get("package") or "")
+        _pkg = job.get("job_package_lpa") or job.get("package")
+        package_str = f"{_pkg} LPA" if _pkg not in (None, "") else ""
 
     job_payload: Dict[str, Any] = {
         "role": job.get("role"),
@@ -2075,6 +2078,8 @@ async def _build_job_integration_payload(job_id: str, job: Dict[str, Any]) -> Di
         "job_type": job.get("job_type"),
         "apply_by": str(job.get("application_close_date", "")),
         "notes": job.get("notes"),
+        "work_mode": job.get("work_mode"),
+        "office_days": job.get("office_days"),
         "applied_candidates": applied_candidates_payload,
     }
 
@@ -3210,8 +3215,8 @@ async def capture_order_endpoint(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Razorpay signature verification failed"
                 )
-            await payments_collection.update_one(
-                {"order_id": request.order_id},
+            _flip = await payments_collection.update_one(
+                {"order_id": request.order_id, "status": {"$ne": "completed"}},
                 {
                     "$set": {
                         "status": "completed",
@@ -3228,8 +3233,8 @@ async def capture_order_endpoint(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Payment capture failed: {capture_result.get('status')}"
                 )
-            await payments_collection.update_one(
-                {"order_id": request.order_id},
+            _flip = await payments_collection.update_one(
+                {"order_id": request.order_id, "status": {"$ne": "completed"}},
                 {
                     "$set": {
                         "status": "completed",
@@ -3239,6 +3244,9 @@ async def capture_order_endpoint(
                 }
             )
         
+        if _flip.modified_count == 0:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This payment has already been processed.")
+
         # Add credits to organization owner's account
         org_owner = await users_collection.find_one({"email": request.org_email})
         if not org_owner:
@@ -3265,10 +3273,13 @@ async def capture_order_endpoint(
             }
             total_credits = new_credits
 
-        await users_collection.update_one(
+        _bucket = "ai_interview_credits" if credit_type == "ai_interview" else "credits"
+        _after = await users_collection.find_one_and_update(
             {"email": request.org_email},
-            {"$set": update_fields},
+            {"$inc": {_bucket: num_credits}, "$set": {"updated_at": datetime.utcnow()}},
+            return_document=ReturnDocument.AFTER,
         )
+        total_credits = (_after or {}).get(_bucket, total_credits)
 
         return {
             "success": True,
@@ -3428,6 +3439,41 @@ def get_applicant_limit_credits(limit: int) -> int:
     return (limit_int + 49) // 50
 
 
+WORK_MODES = ("onsite", "remote", "hybrid")
+
+
+def normalize_work_mode(work_mode: Optional[str], office_days: Optional[int]) -> Tuple[str, Optional[int]]:
+    """Validate work mode. Office days (1-5 per week) only apply to hybrid jobs."""
+    mode = (work_mode or "onsite").strip().lower().replace("-", "").replace(" ", "")
+    if mode in ("onsite", "office", "inoffice"):
+        mode = "onsite"
+    if mode not in WORK_MODES:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Work mode must be On-site, Remote or Hybrid.")
+    if mode != "hybrid":
+        return mode, None
+    try:
+        days = int(office_days) if office_days not in (None, "") else None
+    except (TypeError, ValueError):
+        days = None
+    if days is None or not 1 <= days <= 5:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="For hybrid jobs, enter office days per week (1 to 5).")
+    return mode, days
+
+
+def work_mode_label(job: dict) -> str:
+    mode = (job or {}).get("work_mode") or ""
+    if mode == "remote":
+        return "Remote"
+    if mode == "hybrid":
+        d = job.get("office_days")
+        return f"Hybrid ({d} day{'s' if d != 1 else ''} in office per week)" if d else "Hybrid"
+    if mode == "onsite":
+        return "On-site"
+    return ""
+
+
 class JobPostData(BaseModel):
     role: str
     location: str
@@ -3449,6 +3495,8 @@ async def create_job_post(
     job_type: str = Form(...),
     notes: Optional[str] = Form(""),
     applicant_limit: Optional[int] = Form(None),
+    work_mode: Optional[str] = Form("onsite"),
+    office_days: Optional[str] = Form(None),
     jd_file: UploadFile = File(...),
     current_user: dict = Depends(get_current_user)
 ):
@@ -3462,6 +3510,9 @@ async def create_job_post(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only organizations can access this endpoint"
             )
+
+        work_mode_val, office_days_val = normalize_work_mode(work_mode, office_days)
+        _require_future_close_date(application_close_date)
 
         # Get organization email (owner's email)
         org_email = get_org_email(current_user)
@@ -3586,6 +3637,8 @@ async def create_job_post(
             "job_package_lpa": job_package_lpa_val,  # backward compat
             "job_type": job_type,
             "notes": notes,
+            "work_mode": work_mode_val,
+            "office_days": office_days_val,
             "applied_candidates": [],
             "applicant_limit": applicant_limit,
             "created_at": datetime.utcnow(),
@@ -3595,17 +3648,18 @@ async def create_job_post(
         # Save to open-jobs collection
         result = await open_jobs_collection.insert_one(job_doc)
 
-        # Deduct credits after successful job creation (based on applicant_limit tier)
-        new_credits = current_credits - credits_required
-        await users_collection.update_one(
-            {"email": org_email},
-            {
-                "$set": {
-                    "credits": new_credits,
-                    "updated_at": datetime.utcnow()
-                }
-            }
+        # Deduct credits after successful job creation (based on applicant_limit tier).
+        # Atomic: two posts at the same time can never spend the same credit twice.
+        _after = await users_collection.find_one_and_update(
+            {"email": org_email, "credits": {"$gte": credits_required}},
+            {"$inc": {"credits": -credits_required}, "$set": {"updated_at": datetime.utcnow()}},
+            return_document=ReturnDocument.AFTER,
         )
+        if not _after:
+            await open_jobs_collection.delete_one({"job_id": job_id})
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="Not enough credits to post this job. Please buy credits.")
+        new_credits = _after.get("credits", 0)
 
         print(f"✅ [POST /api/organization-jobpost] Job created: {job_id}, Credits remaining: {new_credits}")
 
@@ -3702,7 +3756,10 @@ async def update_job_application_date(
             detail="Job not found or not open",
         )
 
-    # Optional: validate date string format here if needed
+    if not can_edit_job(job, current_user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You don't have permission to manage this job")
+    _require_future_close_date(application_close_date)
+    application_close_date = str(application_close_date).strip()[:10]
     await open_jobs_collection.update_one(
         {"job_id": job_id, "company.email": org_email},
         {
@@ -3746,6 +3803,8 @@ async def increase_job_applicant_limit(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job not found or not open",
         )
+    if not can_edit_job(job, current_user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You don't have permission to manage this job")
 
     # Current applicants and current limit
     current_count = len(job.get("applied_candidates") or [])
@@ -3787,15 +3846,13 @@ async def increase_job_applicant_limit(
 
     # Deduct extra credits
     if extra_required > 0:
-        await users_collection.update_one(
-            {"email": org_email},
-            {
-                "$set": {
-                    "credits": current_credits - extra_required,
-                    "updated_at": datetime.utcnow(),
-                }
-            },
+        _paid = await users_collection.update_one(
+            {"email": org_email, "credits": {"$gte": extra_required}},
+            {"$inc": {"credits": -extra_required}, "$set": {"updated_at": datetime.utcnow()}},
         )
+        if _paid.modified_count == 0:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="Not enough credits to increase the limit. Please buy credits.")
 
     # Update job with new limit
     await open_jobs_collection.update_one(
@@ -3898,7 +3955,7 @@ async def update_applicant_status(
             )
 
         new_status = status_data.get("status")
-        valid_statuses = ["applied", "decision_pending", "decision_pending_review", "selected_for_interview", "rejected", "selected", "processing", "invitation_sent", "offer_sent", "offer_accepted", "hr_decision_pending", "on_hold"]
+        valid_statuses = ["applied", "decision_pending", "decision_pending_review", "selected_for_interview", "rejected", "selected", "processing", "invitation_sent", "hr_decision_pending", "on_hold"]
         if not new_status or new_status not in valid_statuses:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -4049,13 +4106,33 @@ async def get_ongoing_job_posts(current_user: dict = Depends(get_current_user)):
 
 
 async def _require_org_job(job_id: str, current_user: dict) -> dict:
-    """The job must belong to the caller's organization."""
+    """The job must belong to the caller's organization (members: only jobs they created)."""
     if current_user.get("user_type") != "organization":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only organizations can access this endpoint")
     job = await _find_job_any_state(job_id)
     if not job or (job.get("company") or {}).get("email") != get_org_email(current_user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    if not can_edit_job(job, current_user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You don't have permission to manage this job")
     return job
+
+
+# Candidates in these states are out of the interview flow: old links must not bring them back.
+_CLOSED_CANDIDATE_STATUSES = ("rejected", "offer_sent", "offer_accepted")
+
+
+def _ist_today_str() -> str:
+    return (datetime.utcnow() + timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
+
+
+def _require_future_close_date(value: str) -> None:
+    """Close date must be a real YYYY-MM-DD date, today (IST) or later."""
+    try:
+        d = datetime.strptime(str(value or "").strip()[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enter a valid application close date.")
+    if d < _ist_today_str():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Application close date cannot be in the past.")
 
 
 @app.get("/api/organization-jobpost/{job_id}/applicants")
@@ -4162,6 +4239,10 @@ async def get_job_applicants(
                 applicant["offer_letter_path"] = offer_webhook.get("offer_letter_path")
                 applicant["offer_responded_at"] = offer_webhook.get("responded_at")
 
+        for applicant in applicants:
+            for _r in applicant.get("ongoing_rounds") or []:
+                if isinstance(_r, dict) and "meeting_link" in _r:
+                    _r["meeting_link"] = _real_meet_link(_r.get("meeting_link"))
         return {
             "success": True,
             "applicants": applicants
@@ -4304,12 +4385,12 @@ async def move_expired_jobs_to_ongoing():
     Background task to move jobs from open-jobs to ongoing-jobs when application deadline has passed
     """
     try:
-        # Get today's date in YYYY-MM-DD format
-        today = datetime.utcnow().strftime("%Y-%m-%d")
+        # Today's date in India; a job stays open through its whole close date
+        today = _ist_today_str()
 
-        # Get all expired jobs (where application_close_date <= today)
+        # Expired jobs: close date is before today
         expired_jobs_cursor = open_jobs_collection.find({
-            "application_close_date": {"$lte": today}
+            "application_close_date": {"$lt": today}
         })
 
         moved_count = 0
@@ -4647,7 +4728,7 @@ async def _ai_assessment(job: dict, parsed: dict, additional_details: str):
     if not jd_text:
         jd_text = (f"Job Role: {job.get('role', 'Info not given')}\n"
                    f"Company: {(job.get('company') or {}).get('name', 'Info not given')}\n"
-                   f"Location: {job.get('location', 'Info not given')}\nNotes: {job.get('notes', '')}")
+                   f"Location: {job.get('location', 'Info not given')}\nWork mode: {work_mode_label(job) or 'Info not given'}\nNotes: {job.get('notes', '')}")
     org_email = (job.get("company") or {}).get("email")
     org_data = await organization_data_collection.find_one({"email": org_email}) if org_email else None
     employees_data = await asyncio.to_thread(_build_employees_data_from_org, static_dir, org_data)
@@ -4836,6 +4917,8 @@ async def track_application(track_token: str):
             "company": {"name": (job.get("company") or {}).get("name", "")},
             "location": job.get("location", ""),
             "job_type": job.get("job_type", ""),
+            "work_mode": job.get("work_mode"),
+            "office_days": job.get("office_days"),
             "status": applied.get("status", "applied"),
             "applied_at": applied.get("applied_at"),
             "rounds": _candidate_round_timeline(applied, invites),
@@ -5030,6 +5113,16 @@ def _candidate_safe_details(text: str) -> str:
     return (text or "").split("--- AI Evaluation ---")[0].strip()
 
 
+def _real_meet_link(link) -> str:
+    """A joinable meeting URL, or '' for empty values and placeholders (e.g. meet.google.com/new)."""
+    link = (link or "").strip() if isinstance(link, str) else ""
+    if not link.startswith("https://"):
+        return ""
+    if re.match(r"^https://meet\.google\.com/(new|lookup/?.*)?/?$", link):
+        return ""
+    return link
+
+
 def _candidate_round_timeline(applied: dict, invites: list) -> list:
     """Round history for the candidate: what happened and when. No scores, comments or interviewer feedback."""
     rounds = []
@@ -5061,23 +5154,46 @@ def _candidate_round_timeline(applied: dict, invites: list) -> list:
             "status": "completed",
             "result": result,
         })
+    # Scheduled rounds: ONLY from the application's ongoing_rounds. This is the record the real booking
+    # step writes (candidate picked a slot -> interviewer + meeting link assigned) and exactly what the
+    # company sees, so both sides always show the same thing.
+    for og in applied.get("ongoing_rounds") or []:
+        if (og.get("status") or "scheduled") != "scheduled":
+            continue
+        loc_type = og.get("location_type") or "online"
+        entry = {
+            "round": og.get("round") or "Interview round",
+            "mode": "Offline interview" if loc_type == "offline" else "Online interview",
+            "date": og.get("interview_date") or "",
+            "time": og.get("interview_time") or "",
+            "status": "scheduled",
+            "result": "Upcoming",
+        }
+        link = _real_meet_link(og.get("meeting_link"))
+        if link:
+            entry["meeting_link"] = link  # offline rounds: backup / virtual option, same as in the email
+        if loc_type == "offline" and og.get("location"):
+            entry["location"] = og.get("location")
+        rounds.append(entry)
+
+    # Invitations the candidate still has to act on (pick a time / take the AI interview).
+    # Booked ("submitted") invites are already covered by ongoing_rounds above; nothing is shown
+    # once the candidate is out of the process.
+    if (applied.get("status") or "") in _CLOSED_CANDIDATE_STATUSES:
+        return rounds
     for inv in invites:
         st = inv.get("status")
-        if st in ("cancelled", "completed"):
+        if st in ("cancelled", "completed", "submitted", "superseded"):
             continue
         is_ai = bool(inv.get("is_ai_interview"))
         entry = {
             "round": inv.get("round") or "Interview round",
             "mode": "AI interview" if is_ai else ("Offline interview" if inv.get("location_type") == "offline" else "Online interview"),
-            "date": inv.get("selected_date") or "",
-            "time": inv.get("selected_time") or "",
-            "status": "scheduled" if st == "submitted" else "invited",
-            "result": "Upcoming" if st == "submitted" else ("Waiting for you to take the AI interview" if is_ai else "Waiting for you to pick a time"),
+            "date": "",
+            "time": "",
+            "status": "invited",
+            "result": "Waiting for you to take the AI interview" if is_ai else "Waiting for you to pick a time",
         }
-        if st == "submitted":
-            entry["meeting_link"] = inv.get("meeting_link") or ""
-            entry["location"] = inv.get("location") or ""
-        entry.pop("webhook_id", None)
         if is_ai and inv.get("interview_link"):
             entry["interview_link"] = inv.get("interview_link")
         rounds.append(entry)
@@ -5198,7 +5314,7 @@ async def get_company_profile_for_job(job_id: str):
     open_roles = []
     async for j in open_jobs_collection.find(
         {"company.email": org_email},
-        {"_id": 0, "job_id": 1, "role": 1, "location": 1, "job_type": 1, "application_close_date": 1},
+        {"_id": 0, "job_id": 1, "role": 1, "location": 1, "job_type": 1, "application_close_date": 1, "work_mode": 1, "office_days": 1},
     ).sort("created_at", -1).limit(20):
         open_roles.append(j)
     return {
@@ -5255,8 +5371,9 @@ async def get_public_job(job_id: str):
         job["intake_limit_reached"] = bool(
             isinstance(applicant_limit, int) and applicant_limit > 0 and applicant_count >= applicant_limit
         )
-        # Do not expose applied_candidates list in public endpoint
-        job.pop("applied_candidates", None)
+        # Do not expose applicants, AI interview questions or internal fields publicly
+        for _f in _CANDIDATE_HIDDEN_JOB_FIELDS:
+            job.pop(_f, None)
         return {"success": True, "job": job}
     except HTTPException:
         raise
@@ -5302,6 +5419,9 @@ async def get_single_job(
                 detail="Job not found"
             )
         job["_id"] = str(job["_id"])
+        job["applicant_count"] = len(job.get("applied_candidates") or [])
+        for _f in _CANDIDATE_HIDDEN_JOB_FIELDS:
+            job.pop(_f, None)
         # Check if current user has already applied (for candidates)
         user_has_applied = False
         applied_doc = await job_applied_collection.find_one({
@@ -5676,6 +5796,9 @@ async def send_interview_form(
         })
         
         candidate_status = applicant_doc.get("status") if applicant_doc else None
+        if candidate_status in _CLOSED_CANDIDATE_STATUSES:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="This candidate is no longer in the interview process (rejected or offer stage).")
         
         # If scheduling an AI interview: same job, same person — no two AI interviews
         if is_ai_interview:
@@ -5742,7 +5865,12 @@ async def send_interview_form(
             form_link = f"{frontend_url}/ai-interview?token={webhook_id}"
         else:
             # Regular interview scheduling form
-            form_link = f"{frontend_url}/schedule-interview?webhook_id={webhook_id}&applicantEmail={request.applicantEmail}&applicantName={request.applicantName}&orgEmail={request.orgEmail}&orgName={request.orgName}&round={request.round}&team={request.team}"
+            from urllib.parse import urlencode as _urlencode
+            form_link = f"{frontend_url}/schedule-interview?" + _urlencode({
+                "webhook_id": webhook_id, "applicantEmail": request.applicantEmail or "",
+                "applicantName": request.applicantName or "", "orgEmail": request.orgEmail or "",
+                "orgName": request.orgName or "", "round": request.round or "", "team": request.team or "",
+            })
         
         # Store webhook mapping first to ensure correct matching
         await interview_webhook_collection.insert_one({
@@ -5835,16 +5963,9 @@ async def send_interview_form(
             else:
                 # On successful AI interview invitation, deduct 1 AI interview credit
                 if is_ai_interview:
-                    ai_credits = org_owner.get("ai_interview_credits", 0)
-                    new_ai_credits = max(0, ai_credits - 1)
                     await users_collection.update_one(
-                        {"email": org_email},
-                        {
-                            "$set": {
-                                "ai_interview_credits": new_ai_credits,
-                                "updated_at": datetime.utcnow(),
-                            }
-                        },
+                        {"email": org_email, "ai_interview_credits": {"$gte": 1}},
+                        {"$inc": {"ai_interview_credits": -1}, "$set": {"updated_at": datetime.utcnow()}},
                     )
         except Exception as e:
             print(f"❌ Error sending interview form email: {e}")
@@ -5940,6 +6061,12 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="This interview has already been scheduled"
             )
+        if webhook_record.get("status") == "cancelled":
+            raise HTTPException(status_code=status.HTTP_410_GONE, detail="This interview link is no longer active.")
+        _cand = await job_applied_collection.find_one(
+            {"job_id": webhook_record.get("job_id"), "email": webhook_record.get("applicantEmail")}, {"status": 1})
+        if (_cand or {}).get("status") in _CLOSED_CANDIDATE_STATUSES:
+            raise HTTPException(status_code=status.HTTP_410_GONE, detail="This interview link is no longer active.")
         
         # Import required services
         from services.calendar_service import find_free_team_members_at_time, create_calendar_invite
@@ -6053,12 +6180,14 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
         location = None
         meeting_link = None
         
-        # Always create a meeting link (even for offline interviews - for backup/virtual option)
+        # Always create a meeting link (even for offline interviews - for backup/virtual option).
+        # If Google Meet cannot be created, store NO link: a placeholder like meet.google.com/new would
+        # send the candidate and the interviewer into two different empty meetings.
         try:
-            meeting_link = create_meet_space()
+            meeting_link = _real_meet_link(create_meet_space()) or None
         except Exception as e:
             print(f"⚠️ Error creating Meet space: {e}")
-            meeting_link = f"https://meet.google.com/new"
+            meeting_link = None
         
         # Get job_id early (needed for location fetch)
         job_id = webhook_record.get("job_id")
@@ -6272,7 +6401,7 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
         
         # Update job-applied collection: add to ongoing_rounds and update status
         await job_applied_collection.update_one(
-            {"job_id": job_id, "email": applicant_email},
+            {"job_id": job_id, "email": applicant_email, "status": {"$nin": list(_CLOSED_CANDIDATE_STATUSES)}},
             {
                 "$set": {
                     "status": "processing",  # Move to ongoing rounds
@@ -6742,11 +6871,16 @@ async def send_offer_letter(
         await _require_org_job(job_id, current_user)
         if not await job_applied_collection.find_one({"job_id": job_id, "email": applicantEmail}, {"_id": 1}):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This candidate has not applied to this job")
+        _cur = await job_applied_collection.find_one({"job_id": job_id, "email": applicantEmail}, {"status": 1})
+        if (_cur or {}).get("status") not in ("selected", "offer_sent"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="An offer can only be sent after the candidate is marked Selected.")
         orgEmail = get_org_email(current_user)
         _org_doc = await organization_data_collection.find_one({"email": orgEmail}, {"name": 1})
         if _org_doc and _org_doc.get("name"):
             orgName = _org_doc["name"]  # emails always show the real company name
         
+        _offer_job_id, _offer_email = job_id, applicantEmail
         # Save offer letter to S3 only
         file_ext = os.path.splitext(offer_letter.filename)[1] or ""
         content = await offer_letter.read()
@@ -6770,6 +6904,10 @@ async def send_offer_letter(
         form_link = f"{frontend_url}/offer-response?offer_id={webhook_id}"
         
         # Store offer webhook (store S3 URL or local path)
+        await offer_webhook_collection.update_many(
+            {"job_id": _offer_job_id, "applicantEmail": _offer_email, "status": "pending"},
+            {"$set": {"status": "superseded", "superseded_at": datetime.utcnow()}},
+        )
         await offer_webhook_collection.insert_one({
             "webhook_id": webhook_id,
             "applicantEmail": applicantEmail,
@@ -6885,7 +7023,7 @@ def _build_offer_docx_from_template(
 
     # Basic pieces
     first_name = (request.applicantName or "").split()[0] if request.applicantName else ""
-    today_str = datetime.utcnow().strftime("%B %d, %Y")
+    today_str = (datetime.utcnow() + timedelta(hours=5, minutes=30)).strftime("%d %B %Y").lstrip("0")
 
     org_name = request.orgName or (org_data or {}).get("name", "")
     org_location = (org_data or {}).get("location", "")
@@ -6893,16 +7031,22 @@ def _build_offer_docx_from_template(
     org_website = (org_data or {}).get("website", "")
     employment = employment_type or ""
 
+    def _nice_date(value):
+        try:
+            return datetime.fromisoformat(str(value).strip()[:10]).strftime("%d %B %Y").lstrip("0")
+        except Exception:
+            return value or ""
+
     # Format end date nicely if provided; else treat as \"Not mentioned\" when empty
     end_formatted = ""
     if request.end_date:
         try:
             end_dt = datetime.fromisoformat(request.end_date)
-            end_formatted = end_dt.strftime("%d %B %Y")
+            end_formatted = end_dt.strftime("%d %B %Y").lstrip("0")
         except Exception:
             end_formatted = request.end_date
     else:
-        end_formatted = "Not mentioned"
+        end_formatted = "Not applicable"
 
     # Mapping supports both {{PLACEHOLDER}} style and [Placeholder] style from the sample template
     mapping: Dict[str, str] = {
@@ -6911,13 +7055,13 @@ def _build_offer_docx_from_template(
         "{{CANDIDATE_NAME}}": request.applicantName,
         "{{CANDIDATE_FIRST_NAME}}": first_name,
         "{{ROLE}}": job_role or "the position",
-        "{{START_DATE}}": request.start_date,
+        "{{START_DATE}}": _nice_date(request.start_date),
         "{{END_DATE}}": end_formatted,
         "{{DURATION}}": request.duration,
         "{{ANNUAL_CTC}}": f"{request.currency} {request.annual_ctc}",
         "{{PAY_FREQUENCY}}": request.pay_frequency,
         "{{BENEFITS}}": request.benefits,
-        "{{JOB_ID}}": request.job_id,
+        "{{JOB_ID}}": "PRISM/" + (request.job_id or "").replace("job_", "")[:8].upper(),
         "{{TODAY_DATE}}": today_str,
         "{{COMPANY_ADDRESS}}": org_location,
         "{{COMPANY_PHONE}}": org_phone,
@@ -6930,7 +7074,7 @@ def _build_offer_docx_from_template(
         "[Phone]": org_phone,
         "[HR Email]": (org_data or {}).get("email", "") or request.orgEmail,
         "[www.company.com]": org_website,
-        "Ref: job id": f"Ref: {request.job_id}",
+        "Ref: job id": "Ref: PRISM/" + (request.job_id or "").replace("job_", "")[:8].upper(),
         "[Candidate Full Name]": request.applicantName,
         "[Candidate Address, City – ZIP]": "",  # fill from candidate profile if available later
         "[candidate@email.com]": request.applicantEmail,
@@ -6954,9 +7098,20 @@ def _build_offer_docx_from_template(
             if key in paragraph.text:
                 paragraph.text = paragraph.text.replace(key, val)
 
+    def tidy_separators(paragraph):
+        text = paragraph.text
+        if "|" not in text:
+            return
+        parts = [p.strip() for p in text.split("|")]
+        kept = [p for p in parts if p]
+        cleaned = "  |  ".join(kept)
+        if cleaned != text.strip():
+            paragraph.text = cleaned
+
     # Replace placeholders in body paragraphs
     for paragraph in doc.paragraphs:
         replace_in_paragraph(paragraph)
+        tidy_separators(paragraph)
     # Replace placeholders in tables (e.g. footer with [Company Name], [HR Phone Number])
     for table in doc.tables:
         for row in table.rows:
@@ -7033,12 +7188,17 @@ async def send_offer_letter_auto(
         await _require_org_job(request.job_id, current_user)
         if not await job_applied_collection.find_one({"job_id": request.job_id, "email": request.applicantEmail}, {"_id": 1}):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This candidate has not applied to this job")
+        _cur = await job_applied_collection.find_one({"job_id": request.job_id, "email": request.applicantEmail}, {"status": 1})
+        if (_cur or {}).get("status") not in ("selected", "offer_sent"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="An offer can only be sent after the candidate is marked Selected.")
         if hasattr(request, "orgEmail"):
             request.orgEmail = get_org_email(current_user)
             _org_doc = await organization_data_collection.find_one({"email": request.orgEmail}, {"name": 1})
             if _org_doc and _org_doc.get("name"):
                 request.orgName = _org_doc["name"]  # emails always show the real company name
 
+        _offer_job_id, _offer_email = request.job_id, request.applicantEmail
         # Resolve template path: env OFFER_LETTER_TEMPLATE_PATH, else repo root, else backend/static/templates
         template_path = None
         env_path = os.getenv("OFFER_LETTER_TEMPLATE_PATH", "").strip()
@@ -7122,6 +7282,10 @@ async def send_offer_letter_auto(
         form_link = f"{frontend_url}/offer-response?offer_id={webhook_id}"
 
         # Store offer webhook
+        await offer_webhook_collection.update_many(
+            {"job_id": _offer_job_id, "applicantEmail": _offer_email, "status": "pending"},
+            {"$set": {"status": "superseded", "superseded_at": datetime.utcnow()}},
+        )
         await offer_webhook_collection.insert_one({
             "webhook_id": webhook_id,
             "applicantEmail": request.applicantEmail,
@@ -7216,16 +7380,26 @@ async def submit_offer_response(request: SubmitOfferResponseRequest):
                 detail="Invalid offer ID"
             )
         
+        if webhook_record.get("status") == "superseded":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This offer has been replaced by a newer offer. Please use the link in the latest offer email."
+            )
         # Check if already responded
         if webhook_record.get("status") != "pending":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Offer response has already been submitted"
             )
-        
+        if request.response not in ("accept", "reject"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Response must be accept or reject")
+
         job_id = webhook_record.get("job_id")
         applicant_email = webhook_record.get("applicantEmail")
-        
+        _cur = await job_applied_collection.find_one({"job_id": job_id, "email": applicant_email}, {"status": 1})
+        if (_cur or {}).get("status") != "offer_sent":
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This offer is no longer active.")
+
         # Update webhook status
         new_status = "accepted" if request.response == "accept" else "rejected"
         await offer_webhook_collection.update_one(
@@ -7361,6 +7535,12 @@ async def create_review_request(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Missing required fields"
             )
+
+        await _require_org_job(job_id, current_user)
+        _applied = await job_applied_collection.find_one({"job_id": job_id, "email": applicant_email}, {"resume_url": 1})
+        if not _applied:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This candidate has not applied to this job")
+        resume_url = _applied.get("resume_url") or ""  # never trust a file link from the request
 
         review_id = str(uuid.uuid4())
 
@@ -7757,6 +7937,8 @@ async def start_ai_interview(request: StartAIInterviewRequest):
         applicant = await job_applied_collection.find_one({"job_id": job_id, "email": email})
         if not applicant:
             raise HTTPException(status_code=404, detail="Applicant not found for this job")
+        if applicant.get("status") in _CLOSED_CANDIDATE_STATUSES:
+            raise HTTPException(status_code=410, detail="This interview link is no longer active.")
 
         settings = normalize_interview_settings(invite.get("ai_interview_settings") or job.get("ai_interview_settings"))
         ist_now = datetime.utcnow() + timedelta(hours=5, minutes=30)
@@ -8358,8 +8540,11 @@ async def complete_ai_interview(
         # Update job_applied: move to previous_rounds and update status
         await job_applied_collection.update_one(
             {"job_id": job_id, "email": email},
+            {"$push": {"previous_rounds": round_entry}},
+        )
+        await job_applied_collection.update_one(
+            {"job_id": job_id, "email": email, "status": {"$nin": list(_CLOSED_CANDIDATE_STATUSES)}},
             {
-                "$push": {"previous_rounds": round_entry},
                 "$set": {
                     "status": "selected_for_interview",  # Ready for next round
                     "updated_at": datetime.utcnow()
@@ -8610,6 +8795,48 @@ async def get_interview_feedback(
         )
 
 
+async def _org_can_open_file(url: str, key: str, current_user: dict) -> bool:
+    """Only an organization may open private files, and only files tied to its own jobs."""
+    if current_user.get("user_type") != "organization":
+        return False
+    org_email = get_org_email(current_user)
+
+    async def owns(job_id) -> bool:
+        if not job_id:
+            return False
+        job = await _find_job_any_state(job_id)
+        return bool(job) and (job.get("company") or {}).get("email") == org_email
+
+    parts = key.split("/")
+    if len(parts) >= 2 and parts[0] in ("interviews", "transcripts"):
+        if parts[1].startswith("job_"):
+            return await owns(parts[1])
+        fb = await interview_feedback_collection.find_one(
+            {"$or": [{"session_id": parts[1]}, {"feedback_id": parts[1]}]}, {"job_id": 1})
+        return await owns((fb or {}).get("job_id"))
+    if parts[0] == "jds":
+        for coll in (open_jobs_collection, ongoing_jobs_collection, closed_jobs_collection):
+            if await coll.find_one({"file_path": url, "company.email": org_email}, {"_id": 1}):
+                return True
+        return False
+    if parts[0] == "offers":
+        offer = await offer_webhook_collection.find_one({"$or": [{"offer_letter_path": url}, {"offer_letter_url": url}, {"file_path": url}]}, {"job_id": 1})
+        return await owns((offer or {}).get("job_id"))
+    # uploads/: resumes and profile photos -> the person must have applied to one of this org's jobs
+    emails = set()
+    async for a in job_applied_collection.find({"$or": [{"resume_url": url}, {"resumeUrl": url}]}, {"job_id": 1, "email": 1}).limit(20):
+        if await owns(a.get("job_id")):
+            return True
+    async for u in user_data_collection.find({"$or": [{"profilePhotoUrl": url}, {"resumeUrl": url}, {"resume_url": url}]}, {"email": 1}).limit(5):
+        if u.get("email"):
+            emails.add(u["email"])
+    for em in emails:
+        async for a in job_applied_collection.find({"email": em}, {"job_id": 1}).limit(50):
+            if await owns(a.get("job_id")):
+                return True
+    return False
+
+
 @app.get("/api/storage/presigned-url")
 async def get_presigned_storage_url(
     url: str,
@@ -8628,9 +8855,11 @@ async def get_presigned_storage_url(
     parsed = _parse_s3_website_url(url) or _parse_s3_object_url(url)
     if not parsed:
         raise HTTPException(status_code=400, detail="Could not parse S3 URL")
-    bucket, _ = parsed
+    bucket, key = parsed
     if bucket != get_bucket_name():
         raise HTTPException(status_code=403, detail="URL must be for configured bucket")
+    if not await _org_can_open_file(url, key or "", current_user):
+        raise HTTPException(status_code=403, detail="You don't have access to this file")
     presigned = generate_presigned_url(url, expires_in=3600)
     if not presigned:
         raise HTTPException(status_code=502, detail="Failed to generate presigned URL")

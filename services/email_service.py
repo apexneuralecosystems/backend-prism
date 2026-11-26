@@ -1,3 +1,4 @@
+import re
 import smtplib
 import socket
 import os
@@ -948,7 +949,9 @@ async def send_offer_letter_email(
         # Read offer letter file
         with open(offer_letter_path, 'rb') as f:
             offer_letter_data = f.read()
-            offer_letter_name = os.path.basename(offer_letter_path)
+            _ext = os.path.splitext(offer_letter_path)[1] or ".pdf"
+            _who = re.sub(r"[^A-Za-z0-9]+", "_", applicant_name or "").strip("_") or "Candidate"
+            offer_letter_name = f"Offer_Letter_{_who}{_ext}"
         
         safe_name = esc(applicant_name)
         safe_org = esc(org_name)
