@@ -141,7 +141,8 @@ def install_network_guard():
 
     def guarded_getaddrinfo(host, *args, **kwargs):
         h = host.decode() if isinstance(host, bytes) else str(host)
-        if h in _LOCAL_HOSTS or h.startswith("127."):
+        allowed = {x.strip() for x in os.getenv("SAFE_TEST_ALLOW_HOSTS", "").split(",") if x.strip()}
+        if h in _LOCAL_HOSTS or h.startswith("127.") or h in allowed:
             return real_getaddrinfo(host, *args, **kwargs)
         caller = "".join(traceback.format_stack(limit=8)[:-1]).strip().splitlines()
         where = next((l.strip() for l in reversed(caller) if "backend-prism" in l and "test_mode" not in l), "")

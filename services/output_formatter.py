@@ -55,6 +55,34 @@ def _timeout() -> float:
         return 90.0
 
 
+import threading as _threading
+_call_lock = _threading.Lock()
+_calls_made = 0
+
+
+def _call_budget_check(label: str) -> None:
+    """Hard cap on real OpenAI calls (OPENAI_MAX_CALLS, unset = unlimited). Logged to openai_calls.log."""
+    global _calls_made
+    cap = os.getenv("OPENAI_MAX_CALLS", "").strip()
+    with _call_lock:
+        if cap and _calls_made >= int(cap):
+            raise AgentError(f"OpenAI call limit reached ({cap}); call blocked")
+        _calls_made += 1
+        n = _calls_made
+    try:
+        from pathlib import Path
+        log = Path(__file__).resolve().parent.parent / "openai_calls.log"
+        with open(log, "a", encoding="utf-8") as f:
+            import time as _t
+            f.write(f"{_t.strftime('%H:%M:%S')} call #{n} {label}" + chr(10))
+    except Exception:
+        pass
+
+
+def _max_retries() -> int:
+    return 0 if os.getenv("OPENAI_MAX_CALLS", "").strip() else 2
+
+
 def get_openai_client():
     """Sync OpenAI client (created lazily so importing an agent never needs a key)."""
     api_key = os.getenv("OPENAI_API_KEY")
@@ -62,7 +90,7 @@ def get_openai_client():
         raise AgentError("OPENAI_API_KEY is not set")
     from openai import OpenAI
 
-    return OpenAI(api_key=api_key, timeout=_timeout(), max_retries=2)
+    return OpenAI(api_key=api_key, timeout=_timeout(), max_retries=_max_retries())
 
 
 def get_async_openai_client():
@@ -71,7 +99,7 @@ def get_async_openai_client():
         raise AgentError("OPENAI_API_KEY is not set")
     from openai import AsyncOpenAI
 
-    return AsyncOpenAI(api_key=api_key, timeout=_timeout(), max_retries=2)
+    return AsyncOpenAI(api_key=api_key, timeout=_timeout(), max_retries=_max_retries())
 
 
 # --------------------------------------------------------------------------- #
@@ -293,6 +321,7 @@ def _call_once_sync(
     """
     base = dict(model=model, temperature=temperature, max_tokens=max_tokens, seed=7)
     try:
+        _call_budget_check(schema_name)
         response = client.chat.completions.create(
             messages=_build_messages(system_prompt, user_prompt, False),
             response_format=_response_format(schema_name, schema),
@@ -304,6 +333,7 @@ def _call_once_sync(
         if not _is_response_format_unsupported(exc):
             raise AgentError(f"OpenAI request failed: {exc}") from exc
         try:
+            _call_budget_check(schema_name)
             response = client.chat.completions.create(
                 messages=_build_messages(system_prompt, user_prompt, True),
                 response_format={"type": "json_object"},
@@ -328,6 +358,7 @@ async def _call_once_async(
     """Async twin of :func:`call_openai_json` (uses ``AsyncOpenAI``)."""
     base = dict(model=model, temperature=temperature, max_tokens=max_tokens, seed=7)
     try:
+        _call_budget_check(schema_name)
         response = await client.chat.completions.create(
             messages=_build_messages(system_prompt, user_prompt, False),
             response_format=_response_format(schema_name, schema),
@@ -339,6 +370,7 @@ async def _call_once_async(
         if not _is_response_format_unsupported(exc):
             raise AgentError(f"OpenAI request failed: {exc}") from exc
         try:
+            _call_budget_check(schema_name)
             response = await client.chat.completions.create(
                 messages=_build_messages(system_prompt, user_prompt, True),
                 response_format={"type": "json_object"},

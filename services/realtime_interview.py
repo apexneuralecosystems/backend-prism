@@ -176,14 +176,19 @@ def realtime_model() -> str:
 
 def build_session_config(instructions: str) -> Dict[str, Any]:
     """Realtime session config (GA format)."""
-    vad_type = os.getenv("OPENAI_REALTIME_VAD", "server_vad").strip()
+    # semantic_vad: the model decides the candidate has finished from WHAT they said (not just silence),
+    # so thinking pauses, "umm", coughs and background sounds don't make the AI jump in.
+    vad_type = os.getenv("OPENAI_REALTIME_VAD", "semantic_vad").strip()
+    # interrupt_response=False: a short noise can't cut the AI off mid-sentence. The browser stops the AI
+    # only when the candidate really talks over it for ~0.7s (see AIInterview.tsx, barge-in filter).
+    interrupt = os.getenv("OPENAI_REALTIME_SERVER_INTERRUPT", "false").strip().lower() in ("1", "true", "yes")
     if vad_type == "semantic_vad":
         turn_detection: Dict[str, Any] = {
             "type": "semantic_vad",
             # low = wait longer before deciding the candidate has finished
             "eagerness": os.getenv("OPENAI_REALTIME_VAD_EAGERNESS", "low"),
             "create_response": True,
-            "interrupt_response": True,
+            "interrupt_response": interrupt,
         }
     else:
         turn_detection = {
@@ -193,7 +198,7 @@ def build_session_config(instructions: str) -> Dict[str, Any]:
             # how long the candidate must be silent before the AI answers
             "silence_duration_ms": int(os.getenv("OPENAI_REALTIME_SILENCE_MS", "700")),
             "create_response": True,
-            "interrupt_response": True,
+            "interrupt_response": interrupt,
         }
     return {
         "type": "realtime",

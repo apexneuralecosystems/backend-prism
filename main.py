@@ -4456,6 +4456,13 @@ async def apply_for_job(
             parsed_resume_data = await asyncio.to_thread(parser.parse, resume_text)
         except ValueError as e:
             print(f"❌ [APPLY] Resume parse error: {e}")
+            msg = str(e)
+            if any(k in msg for k in ("OpenAI request failed", "call limit", "OPENAI_API_KEY", "429", "insufficient_quota", "timed out")):
+                # Our AI service is down/busy - don't blame the candidate's resume
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Our system is busy right now. Please try applying again in a few minutes."
+                )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Could not parse your resume. Please ensure the PDF contains readable text."
@@ -5598,6 +5605,9 @@ async def send_interview_form(
         if not await job_applied_collection.find_one({"job_id": request.job_id, "email": request.applicantEmail}, {"_id": 1}):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This candidate has not applied to this job")
         request.orgEmail = get_org_email(current_user)
+        _org_doc = await organization_data_collection.find_one({"email": request.orgEmail}, {"name": 1})
+        if _org_doc and _org_doc.get("name"):
+            request.orgName = _org_doc["name"]  # emails always show the real company name
         
         # Get organization owner (for credits)
         org_email = get_org_email(current_user)
@@ -6651,6 +6661,9 @@ async def send_offer_letter(
         if not await job_applied_collection.find_one({"job_id": job_id, "email": applicantEmail}, {"_id": 1}):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This candidate has not applied to this job")
         orgEmail = get_org_email(current_user)
+        _org_doc = await organization_data_collection.find_one({"email": orgEmail}, {"name": 1})
+        if _org_doc and _org_doc.get("name"):
+            orgName = _org_doc["name"]  # emails always show the real company name
         
         # Save offer letter to S3 only
         file_ext = os.path.splitext(offer_letter.filename)[1] or ""
@@ -6940,6 +6953,9 @@ async def send_offer_letter_auto(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This candidate has not applied to this job")
         if hasattr(request, "orgEmail"):
             request.orgEmail = get_org_email(current_user)
+            _org_doc = await organization_data_collection.find_one({"email": request.orgEmail}, {"name": 1})
+            if _org_doc and _org_doc.get("name"):
+                request.orgName = _org_doc["name"]  # emails always show the real company name
 
         # Resolve template path: env OFFER_LETTER_TEMPLATE_PATH, else repo root, else backend/static/templates
         template_path = None
