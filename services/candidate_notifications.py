@@ -9,8 +9,9 @@ import os
 from typing import Optional
 
 from services.email_service import send_mail
+from services.email_layout import render_email, paragraph, button_row, link_fallback, signature
 
-# event -> (subject, headline, body paragraph, accent colour)
+# event -> (subject, headline, body paragraph, eyebrow label)
 _EVENTS = {
     "application_received": (
         "We received your application for {role} at {company}",
@@ -18,42 +19,49 @@ _EVENTS = {
         "Thank you for applying for the <b>{role}</b> role at {company}. "
         "Our team will review your profile and you will get every update by email. "
         "You can check your application status any time using the button below.",
-        "#2563eb",
+        "Application update",
     ),
     "shortlisted": (
         "You're shortlisted for {role} at {company}",
         "You've been shortlisted",
         "Good news! After reviewing your application for <b>{role}</b>, the hiring team at {company} has shortlisted you for the interview process. "
         "You will receive a separate email with the interview details soon.",
-        "#2563eb",
+        "Application update",
     ),
     "round_cleared": (
         "You cleared the {round} for {role} at {company}",
         "You cleared the {round}",
         "Congratulations! You have successfully cleared the <b>{round}</b> for the <b>{role}</b> role. "
         "The hiring team will contact you about the next step soon.",
-        "#059669",
+        "Interview update",
     ),
     "round_rescheduled": (
         "Your {round} for {role} will be rescheduled",
         "Your interview will be rescheduled",
         "Your <b>{round}</b> for the <b>{role}</b> role needs to be rescheduled. "
         "You will receive a new invitation with a new time shortly. No action is needed from you right now.",
-        "#d97706",
+        "Interview update",
     ),
     "ai_interview_received": (
         "We received your AI interview for {role} at {company}",
         "Thank you for completing your interview",
         "We have received your <b>{round}</b> (AI interview) for the <b>{role}</b> role. "
         "The hiring team will review it and get back to you with the next steps.",
-        "#7c3aed",
+        "Interview update",
+    ),
+    "on_hold": (
+        "Update on your application for {role} at {company}",
+        "Your application is under review",
+        "The final round for the <b>{role}</b> role at {company} is complete, and the hiring team is now reviewing your application. "
+        "They will share an update with you soon. No action is needed from you right now.",
+        "Application update",
     ),
     "selected": (
         "Congratulations! You're selected for {role} at {company}",
         "You've been selected",
         "Congratulations! You have been selected for the <b>{role}</b> role at {company}. "
         "The hiring team will share the offer details with you shortly.",
-        "#059669",
+        "Application update",
     ),
     "rejected": (
         "Update on your application for {role} at {company}",
@@ -61,14 +69,14 @@ _EVENTS = {
         "Thank you for your interest in the <b>{role}</b> role at {company} and for the time you invested{round_part}. "
         "After careful consideration, the team has decided not to move forward with your application at this time. "
         "We encourage you to apply for future openings that match your profile.",
-        "#475569",
+        "Application update",
     ),
     "no_show": (
         "Update on your application for {role} at {company}",
         "Update on your application",
         "We noticed you were unable to attend the <b>{round}</b> for the <b>{role}</b> role, so the team is unable to move forward with your application at this time. "
         "If this was due to an emergency, please reply to this email.",
-        "#475569",
+        "Interview update",
     ),
 }
 
@@ -76,7 +84,7 @@ _EVENTS = {
 def _render(event: str, name: str, role: str, company: str, round_name: str, track_url: str = "") -> Optional[tuple]:
     if event not in _EVENTS:
         return None
-    subj_t, head_t, body_t, color = _EVENTS[event]
+    subj_t, head_t, body_t, eyebrow = _EVENTS[event]
     safe = {
         "role": html.escape(role or "the position"),
         "company": html.escape(company or "the company"),
@@ -91,29 +99,25 @@ def _render(event: str, name: str, role: str, company: str, round_name: str, tra
     frontend = (os.getenv("FRONTEND_PUBLIC_URL") or os.getenv("FRONTEND_URL") or "").rstrip("/")
     link = track_url or (f"{frontend}/jobs" if frontend else "")
     link_label = "Track your application" if track_url else "View your applications"
-    link_html = (
-        f'<p style="margin:24px 0 0"><a href="{html.escape(link)}" '
-        f'style="background:{color};color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600;display:inline-block">'
-        f"{link_label}</a></p>"
-        if link else ""
+    body_html = (
+        paragraph(f"Hi {html.escape(name or 'there')},")
+        + paragraph(body)
+        + (button_row([(link_label, link, "primary")]) + link_fallback(link) if link else "")
+        + signature(f"{safe['company']} Hiring Team")
     )
-    html_body = f"""<!DOCTYPE html><html><body style="margin:0;background:#f1f5f9;font-family:Arial,Helvetica,sans-serif;color:#1e293b">
-<table width="100%" cellpadding="0" cellspacing="0" style="padding:24px 12px"><tr><td align="center">
-<table width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:12px;overflow:hidden">
-<tr><td style="background:{color};padding:20px 24px;color:#ffffff;font-size:20px;font-weight:700">{headline}</td></tr>
-<tr><td style="padding:24px;font-size:15px;line-height:1.6">
-<p style="margin:0 0 12px">Hi {html.escape(name or 'there')},</p>
-<p style="margin:0">{body}</p>
-{link_html}
-<p style="margin:24px 0 0;color:#64748b;font-size:13px">Best regards,<br>{safe['company']} Hiring Team</p>
-</td></tr></table>
-<p style="color:#94a3b8;font-size:12px;margin:12px 0 0">Sent via PRISM</p>
-</td></tr></table></body></html>"""
+    html_body = render_email(
+        title=html.unescape(headline),
+        eyebrow=eyebrow,
+        body_html=body_html,
+        preheader=subject,
+        footer_note=f"You received this because you applied for {role or 'a role'} at {company or 'this company'} through PRISM.",
+    )
     text = (
         f"Hi {name or 'there'},\n\n"
         + html.unescape(body.replace("<b>", "").replace("</b>", ""))
         + (f"\n\n{link_label}: {link}" if link else "")
         + f"\n\nBest regards,\n{company or 'The'} Hiring Team"
+        + "\n\n--\nSent by PRISM - ApexNeural"
     )
     return subject, text, html_body
 

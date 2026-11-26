@@ -769,6 +769,7 @@ async def _startup_tasks():
     await _ensure_indexes()
     asyncio.create_task(_job_status_scheduler())
     asyncio.create_task(_recording_retention_scheduler())
+    asyncio.create_task(_recording_sweeper())
 
 if local_storage():
     LOCAL_S3_DIR.mkdir(parents=True, exist_ok=True)
@@ -3897,7 +3898,7 @@ async def update_applicant_status(
             )
 
         new_status = status_data.get("status")
-        valid_statuses = ["applied", "decision_pending", "decision_pending_review", "selected_for_interview", "rejected", "selected", "processing", "invitation_sent", "offer_sent", "offer_accepted"]
+        valid_statuses = ["applied", "decision_pending", "decision_pending_review", "selected_for_interview", "rejected", "selected", "processing", "invitation_sent", "offer_sent", "offer_accepted", "hr_decision_pending", "on_hold"]
         if not new_status or new_status not in valid_statuses:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -3977,6 +3978,8 @@ async def update_applicant_status(
                 _event = "rejected"
             elif new_status == "selected":
                 _event = "selected"
+            elif new_status == "on_hold":
+                _event = "on_hold"
             elif new_status == "selected_for_interview" and _old_status in (None, "applied", "processing", "decision_pending", "decision_pending_review"):
                 _event = "shortlisted"
             if _event:
@@ -4481,34 +4484,11 @@ async def apply_for_job(
             upsert=True
         )
 
-        # JD text for comparator (S3 or local)
-        jd_text = _read_text_from_static_file_or_s3(static_dir, job_details.get("file_path", ""))
-        if not jd_text:
-            jd_text = f"""Job Role: {job_details.get('role', 'Info not given')}
-Company: {job_details.get('company', {}).get('name', 'Info not given')}
-Location: {job_details.get('location', 'Info not given')}
-Notes: {job_details.get('notes', '')}"""
-
-        # Build employees_data from org for previous-employee comparison
-        org_email = job_details.get("company", {}).get("email")
-        org_data = await organization_data_collection.find_one({"email": org_email}) if org_email else None
-        employees_data = await asyncio.to_thread(_build_employees_data_from_org, static_dir, org_data)
-
-        # Run comparator agent (AI evaluation) with previous employees
-        additional_info = {}
-        if user_additional_details:
-            additional_info["additional_details"] = user_additional_details
+        # AI evaluation (same helper as Quick Apply / HR add): text report + structured scores
         try:
-            comparator = ComparatorAgent(employees_data=employees_data)
-            ai_evaluation = await asyncio.to_thread(
-                comparator.process,
-                candidate_data=parsed_resume_data,
-                job_description=jd_text,
-                additional_info=additional_info
-            )
-        except Exception as e:
-            print(f"⚠️ [APPLY] ComparatorAgent error (continuing without AI summary): {e}")
-            ai_evaluation = ""  # don't duplicate the user's own details
+            ai_evaluation, ai_assessment = await _ai_assessment(job_details, parsed_resume_data, user_additional_details)
+        except IntakeError:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=AI_BUSY_MESSAGE)
 
         combined_details = (user_additional_details + "\n\n--- AI Evaluation ---\n" + ai_evaluation).strip() if user_additional_details else ai_evaluation
 
@@ -4539,6 +4519,7 @@ Notes: {job_details.get('notes', '')}"""
             "resume_url": resume_url,
             "status": "applied",
             "additional_details": combined_details,
+            "ai_assessment": ai_assessment,
             "applied_at": datetime.utcnow()
         }
 
@@ -4621,26 +4602,69 @@ async def _parse_resume_safe(text: str) -> dict:
         return {}
 
 
-async def _ai_evaluation_for(job: dict, parsed: dict, additional_details: str) -> str:
-    """Same comparator evaluation as the normal apply flow."""
+def _structured_assessment(result: dict) -> dict:
+    """Clean, typed copy of the AI assessment for storage (scores always ints 0-100 or None)."""
+    def score(v):
+        try:
+            return max(0, min(100, int(round(float(v)))))
+        except (TypeError, ValueError):
+            return None
+    jd = result.get("jd_analysis") or {}
+    cf = result.get("cultural_fit") or {}
+    ok = "error" not in jd and jd.get("jd_relevance_score") is not None
+    return {
+        "jd_match": {
+            "available": ok,
+            "score": score(jd.get("jd_relevance_score")) if ok else None,
+            "recommendation": jd.get("recommendation") if ok else None,
+            "sub_scores": {k: score(v) for k, v in (jd.get("sub_scores") or {}).items()} if ok else {},
+            "matched_skills": list(jd.get("matched_skills") or []) if ok else [],
+            "missing_skills": list(jd.get("missing_skills") or []) if ok else [],
+            "missing_must_have": list(jd.get("missing_must_have") or []) if ok else [],
+            "strengths": list(jd.get("strengths") or []) if ok else [],
+            "gaps": list(jd.get("gaps") or []) if ok else [],
+            "summary": jd.get("summary") if ok else None,
+        },
+        "cultural_fit": {
+            "score": score(cf.get("score")) if cf.get("score") is not None else None,
+            "recommendation": cf.get("recommendation"),
+            "breakdown": cf.get("breakdown") or {},
+            "employees_compared": cf.get("employee_count", 0),
+        },
+        "evaluated_at": datetime.utcnow(),
+    }
+
+
+async def _ai_assessment(job: dict, parsed: dict, additional_details: str):
+    """
+    Same comparator evaluation for every apply path. Returns (report_text, structured_assessment).
+    If the AI service is down while scoring, raises IntakeError('ai_unavailable') so nothing is saved half-done.
+    """
+    from services.ai_health import is_ai_unavailable
     if not parsed:
-        return ""
+        return "", None
+    jd_text = await asyncio.to_thread(_read_text_from_static_file_or_s3, static_dir, job.get("file_path", "")) or ""
+    if not jd_text:
+        jd_text = (f"Job Role: {job.get('role', 'Info not given')}\n"
+                   f"Company: {(job.get('company') or {}).get('name', 'Info not given')}\n"
+                   f"Location: {job.get('location', 'Info not given')}\nNotes: {job.get('notes', '')}")
+    org_email = (job.get("company") or {}).get("email")
+    org_data = await organization_data_collection.find_one({"email": org_email}) if org_email else None
+    employees_data = await asyncio.to_thread(_build_employees_data_from_org, static_dir, org_data)
+    info = {"additional_details": additional_details} if additional_details else {}
     try:
-        jd_text = await asyncio.to_thread(_read_text_from_static_file_or_s3, static_dir, job.get("file_path", "")) or ""
-        if not jd_text:
-            jd_text = (f"Job Role: {job.get('role', 'Info not given')}\n"
-                       f"Company: {(job.get('company') or {}).get('name', 'Info not given')}\n"
-                       f"Location: {job.get('location', 'Info not given')}\nNotes: {job.get('notes', '')}")
-        org_email = (job.get("company") or {}).get("email")
-        org_data = await organization_data_collection.find_one({"email": org_email}) if org_email else None
-        employees_data = await asyncio.to_thread(_build_employees_data_from_org, static_dir, org_data)
-        info = {"additional_details": additional_details} if additional_details else {}
         comparator = ComparatorAgent(employees_data=employees_data)
-        return await asyncio.to_thread(comparator.process, candidate_data=parsed,
-                                       job_description=jd_text, additional_info=info) or ""
+        result = await asyncio.to_thread(comparator.process_structured, candidate_data=parsed,
+                                         job_description=jd_text, additional_info=info)
     except Exception as e:
-        print(f"[intake] AI evaluation failed (continuing): {e}")
-        return ""
+        if is_ai_unavailable(e):
+            raise IntakeError("ai_unavailable", AI_BUSY_MESSAGE)
+        print(f"[assessment] failed (continuing without AI summary): {e}")
+        return "", None
+    jd_err = (result.get("jd_analysis") or {}).get("error")
+    if jd_err and is_ai_unavailable(jd_err):
+        raise IntakeError("ai_unavailable", AI_BUSY_MESSAGE)
+    return result.get("report_text") or "", _structured_assessment(result)
 
 
 async def _job_for_intake(job_id: str, allow_ongoing: bool):
@@ -4678,19 +4702,20 @@ async def _intake_application(*, job_id: str, allow_ongoing: bool, name: str, em
 
     if parsed is None:
         parsed = await _parse_resume_safe(resume_text)
-    ai_evaluation = await _ai_evaluation_for(job, parsed, additional_details)
+    ai_evaluation, assessment = await _ai_assessment(job, parsed, additional_details)
     combined = (additional_details + "\n\n--- AI Evaluation ---\n" + ai_evaluation).strip() if additional_details else ai_evaluation
 
     async with _intake_lock:
         return await _intake_commit(job_id=job_id, allow_ongoing=allow_ongoing, name=name, email=email, phone=phone,
                                     resume_url=resume_url, combined=combined, source=source, parsed=parsed,
-                                    added_by=added_by)
+                                    added_by=added_by, assessment=assessment)
 
 
 _intake_lock = asyncio.Lock()
 
 
-async def _intake_commit(*, job_id, allow_ongoing, name, email, phone, resume_url, combined, source, parsed, added_by):
+async def _intake_commit(*, job_id, allow_ongoing, name, email, phone, resume_url, combined, source, parsed, added_by,
+                         assessment=None):
     """Duplicate/limit re-check + write, serialized so two copies of one person can never both be added."""
     if await job_applied_collection.find_one({"job_id": job_id, "email": email}, {"_id": 1}):
         raise IntakeError("duplicate", "Already applied for this job")
@@ -4711,6 +4736,7 @@ async def _intake_commit(*, job_id, allow_ongoing, name, email, phone, resume_ur
         "job_id": job_id, "name": name, "email": email, "phone": phone or "", "resume_url": resume_url,
         "status": "applied", "additional_details": combined or "", "applied_at": now,
         "source": source, "track_token": track_token, "parsed_resume_data": parsed or {},
+        "ai_assessment": assessment,
     }
     if added_by:
         doc["added_by"] = added_by
@@ -5023,6 +5049,8 @@ def _candidate_round_timeline(applied: dict, invites: list) -> list:
             result = "Selected"
         elif outcome == "rejected":
             result = "Not selected"
+        elif outcome == "final_review":
+            result = "Completed - final decision pending"
         else:
             result = "Completed"
         rounds.append({
@@ -5593,6 +5621,7 @@ class SendInterviewFormRequest(BaseModel):
     location_type: str  # "online" or "offline"
     is_ai_interview: Optional[bool] = False  # NEW: Flag for AI interview
     ai_interview_settings: Optional[Dict[str, Any]] = None  # questions, duration, difficulty, type, focus
+    is_final_round: Optional[bool] = False  # final round: interviewer only reviews, HR decides
 
 @app.post("/api/send-interview-form")
 async def send_interview_form(
@@ -5729,6 +5758,7 @@ async def send_interview_form(
             "is_ai_interview": is_ai_interview,
             "interview_link": form_link if is_ai_interview else "",
             "token_required": bool(is_ai_interview),
+            "is_final_round": bool(getattr(request, "is_final_round", False)) and not is_ai_interview,
             "ai_interview_settings": _ai_settings if is_ai_interview else None,
             "created_at": datetime.utcnow()
         })
@@ -5781,7 +5811,8 @@ async def send_interview_form(
                     round_name=request.round,
                     org_name=request.orgName,
                     job_id=request.job_id,
-                    jd_file_path=jd_file_path
+                    jd_file_path=jd_file_path,
+                    duration_minutes=(_ai_settings or {}).get("duration_minutes"),
                 )
                 finally:
                     if jd_file_path and job and is_s3_url((job.get("file_path") or "")) and str(jd_file_path).startswith(tempfile.gettempdir() or "/tmp"):
@@ -6109,7 +6140,18 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
                         msg["From"] = organizer_email
                         msg["To"] = email_addr
                         msg["Subject"] = f"Interview Invitation - {webhook_record.get('round')}"
-                        msg.attach(MIMEText(f"Please find the calendar invite attached."))
+                        from services.email_layout import render_email, paragraph
+                        _alt = MIMEMultipart("alternative")
+                        _alt.attach(MIMEText("Please find the calendar invite attached. Open the invite.ics file to add the interview to your calendar.", "plain"))
+                        _alt.attach(MIMEText(render_email(
+                            title=f"Interview invitation - {webhook_record.get('round')}",
+                            eyebrow="Calendar invite",
+                            body_html=paragraph("Please find the calendar invite for this interview attached.")
+                                      + paragraph("Open the attached invite.ics file to add the interview to your calendar."),
+                            preheader="Calendar invite for your interview",
+                            footer_note="You received this because you are part of this interview.",
+                        ), "html"))
+                        msg.attach(_alt)
                         
                         part = MIMEText(ics_content, "calendar;method=REQUEST")
                         part.add_header("Content-Disposition", "attachment; filename=invite.ics")
@@ -6132,6 +6174,7 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
         await interview_feedback_collection.insert_one({
             "feedback_id": feedback_webhook_id,
             "webhook_id": request.webhook_id,
+            "is_final_round": bool(webhook_record.get("is_final_round", False)),
             "job_id": job_id,
             "applicant_email": applicant_email,
             "applicant_name": webhook_record.get("applicantName"),
@@ -6447,6 +6490,31 @@ async def submit_interview_feedback(request: InterviewFeedbackRequest):
                     }
                 )
         
+        elif feedback_record.get("is_final_round"):  # final round, attended: review only, HR decides
+            round_details["scores"] = {
+                "technical_configuration": request.technical_configuration,
+                "technical_customization": request.technical_customization,
+                "communication_skills": request.communication_skills,
+                "leadership_abilities": request.leadership_abilities,
+                "enthusiasm": request.enthusiasm,
+                "teamwork": request.teamwork,
+                "attitude": request.attitude,
+            }
+            round_details["interview_outcome"] = "final_review"
+            round_details["is_final_round"] = True
+            if request.comments:
+                round_details["comments"] = request.comments
+            await job_applied_collection.update_one(
+                {"job_id": job_id, "email": applicant_email},
+                {"$set": {"status": "hr_decision_pending", "updated_at": datetime.utcnow()},
+                 "$pull": {"ongoing_rounds": {"feedback_id": request.feedback_id}},
+                 "$push": {"previous_rounds": round_details}})
+            for collection in [open_jobs_collection, ongoing_jobs_collection, closed_jobs_collection]:
+                await collection.update_one(
+                    {"job_id": job_id, "applied_candidates.email": applicant_email},
+                    {"$set": {"applied_candidates.$.status": "hr_decision_pending",
+                              "applied_candidates.$.updated_at": datetime.utcnow()}})
+
         else:  # candidate_attended == "yes"
             # Candidate attended - process scores and outcome
             scores = {
@@ -6555,7 +6623,8 @@ async def submit_interview_feedback(request: InterviewFeedbackRequest):
         elif request.candidate_attended == "reschedule":
             _event = "round_rescheduled"
         else:
-            _event = {"rejected": "rejected", "proceed": "round_cleared", "selected": "selected"}.get(request.interview_outcome, "")
+            _event = "" if feedback_record.get("is_final_round") else \
+                {"rejected": "rejected", "proceed": "round_cleared", "selected": "selected"}.get(request.interview_outcome, "")
         if _event:
             await _notify_candidate_for_job(job_id, applicant_email, _event, round_name=round_name or "",
                                             name=feedback_record.get("applicant_name", ""))
@@ -6577,7 +6646,7 @@ async def submit_interview_feedback(request: InterviewFeedbackRequest):
                         "teamwork": request.teamwork,
                         "attitude": request.attitude,
                         "comments": request.comments or "",
-                        "interview_outcome": request.interview_outcome
+                        "interview_outcome": "final_review" if (feedback_record.get("is_final_round") and request.candidate_attended == "yes") else request.interview_outcome
                     }
                 }
             }
@@ -6626,7 +6695,10 @@ async def check_feedback_status(request: Dict[str, Any] = Body(...)):
         return {
             "success": True,
             "exists": True,
-            "submitted": is_submitted
+            "submitted": is_submitted,
+            "is_final_round": bool(feedback_record.get("is_final_round", False)),
+            "round": feedback_record.get("round", ""),
+            "applicant_name": feedback_record.get("applicant_name", ""),
         }
     except Exception as e:
         print(f"❌ Error checking feedback status: {e}")
@@ -7331,208 +7403,26 @@ async def create_review_request(
         from_email = os.getenv("FROM_EMAIL") or os.getenv("FROM_email")
         password = os.getenv("EMAIL_PASSWORD")
         
-        html_body = f"""
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <style>
-        body {{ 
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif;
-            line-height: 1.6; 
-            color: #111827;
-            background: linear-gradient(135deg, #facc15 0%, #eab308 100%);
-            margin: 0;
-            padding: 40px 20px;
-        }}
-        .container {{ 
-            max-width: 640px; 
-            margin: 0 auto; 
-            background: #ffffff;
-            border-radius: 20px;
-            overflow: hidden;
-            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-        }}
-        .header {{ 
-            background: linear-gradient(135deg, #facc15 0%, #eab308 100%);
-            color: white; 
-            padding: 40px 32px; 
-            text-align: center;
-        }}
-        .header-icon {{
-            width: 80px;
-            height: 80px;
-            background: rgba(255, 255, 255, 0.2);
-            border-radius: 20px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            margin: 0 auto 20px;
-            font-size: 42px;
-            backdrop-filter: blur(10px);
-        }}
-        .header h2 {{
-            margin: 0;
-            font-size: 28px;
-            font-weight: 800;
-            letter-spacing: -0.5px;
-        }}
-        .header p {{
-            margin: 8px 0 0 0;
-            font-size: 15px;
-            opacity: 0.95;
-            font-weight: 500;
-        }}
-        .content {{ 
-            background: #ffffff; 
-            padding: 36px 32px;
-        }}
-        .content p {{
-            margin: 0 0 16px 0;
-            font-size: 15px;
-            line-height: 1.7;
-            color: #4b5563;
-        }}
-        .content p.greeting {{
-            font-size: 16px;
-            font-weight: 600;
-            color: #111827;
-            margin-bottom: 20px;
-        }}
-        .details-box {{
-            background: linear-gradient(to bottom right, #fef9c3, #fef08a);
-            padding: 24px;
-            border-radius: 16px;
-            margin: 28px 0;
-            border: 2px solid #facc15;
-            box-shadow: 0 4px 12px rgba(250, 204, 21, 0.15);
-        }}
-        .details-box h3 {{
-            margin: 0 0 16px 0;
-            font-size: 18px;
-            font-weight: 700;
-            color: #b45309;
-        }}
-        .details-box p {{
-            margin: 10px 0;
-            font-size: 14px;
-            color: #1f2937;
-        }}
-        .details-box strong {{
-            font-weight: 700;
-            color: #111827;
-            min-width: 140px;
-            display: inline-block;
-        }}
-        .button {{ 
-            display: inline-block; 
-            padding: 18px 40px; 
-            background: linear-gradient(135deg, #facc15 0%, #eab308 100%);
-            color: #1f2937; 
-            text-decoration: none; 
-            border-radius: 14px; 
-            margin: 24px 0;
-            font-weight: 700;
-            font-size: 16px;
-            box-shadow: 0 8px 24px rgba(250, 204, 21, 0.4);
-            transition: all 0.3s;
-            text-align: center;
-            letter-spacing: 0.3px;
-        }}
-        .button:hover {{
-            transform: translateY(-2px);
-            box-shadow: 0 10px 28px rgba(250, 204, 21, 0.5);
-        }}
-        .info-note {{
-            background: linear-gradient(to right, #dbeafe, #e0e7ff);
-            border-left: 4px solid #3b82f6;
-            padding: 16px 20px;
-            border-radius: 12px;
-            margin: 24px 0;
-        }}
-        .info-note p {{
-            margin: 0;
-            color: #1e40af;
-            font-weight: 500;
-            font-size: 14px;
-        }}
-        .link-box {{
-            background: #f9fafb;
-            border: 2px dashed #cbd5e1;
-            padding: 16px 20px;
-            border-radius: 12px;
-            margin: 20px 0;
-            word-break: break-all;
-        }}
-        .link-box p {{
-            margin: 0;
-            color: #facc15;
-            font-size: 13px;
-            font-weight: 600;
-            text-align: center;
-        }}
-        .footer {{ 
-            text-align: center;
-            background: linear-gradient(to bottom, #f9fafb, #f3f4f6);
-            padding: 24px 32px;
-            border-top: 2px solid #e5e7eb;
-        }}
-        .footer p {{
-            margin: 6px 0;
-            color: #6b7280;
-            font-size: 13px;
-        }}
-        a {{
-            color: #2563eb;
-            text-decoration: none;
-            font-weight: 600;
-        }}
-        a:hover {{
-            text-decoration: underline;
-        }}
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="header">
-            <div class="header-icon">📋</div>
-            <h2>Candidate Review Request</h2>
-            <p>Your decision is needed</p>
-        </div>
-        <div class="content">
-            <p class="greeting">👋 Hello,</p>
-            <p>You have been asked to review a candidate for a position. Please review the candidate's profile and provide your decision.</p>
-            <div class="details-box">
-                <h3>📋 Candidate Information</h3>
-                <p><strong>👤 Name:</strong> {applicant_name}</p>
-                <p><strong>📧 Email:</strong> <a href="mailto:{applicant_email}">{applicant_email}</a></p>
-                <p><strong>📄 Resume:</strong> <a href="{resume_link}" target="_blank">View Resume →</a></p>
-            </div>
-            {f'<div class="details-box" style="background: linear-gradient(to bottom right, #f0f9ff, #e0f2fe); border-color: #3b82f6;"><h3 style="color: #1e40af;">📝 Additional Details</h3><div style="font-size: 13px; line-height: 1.6; color: #475569; white-space: pre-wrap;">{additional_details}</div></div>' if additional_details else ''}
-            <div class="info-note">
-                <p>📌 Please review the candidate's profile and submit your decision using the button below.</p>
-            </div>
-            <div style="text-align: center; margin: 32px 0;">
-                <a href="{review_link}" class="button">📋 Submit Review Decision</a>
-            </div>
-            <p style="text-align: center; color: #6b7280; font-size: 14px; margin: 20px 0;">If the button doesn't work, copy and paste this link into your browser:</p>
-            <div class="link-box">
-                <p>{review_link}</p>
-            </div>
-            <p style="margin-top: 32px; padding-top: 24px; border-top: 2px solid #e5e7eb;">
-                <strong>Best regards,</strong><br>
-                <strong style="color: #facc15; font-size: 16px;">PRISM Recruiting Team</strong>
-            </p>
-        </div>
-        <div class="footer">
-            <p><strong>© 2024 PRISM</strong> - APEXNEURAL</p>
-            <p>This is an automated message. Please do not reply to this email.</p>
-        </div>
-    </div>
-</body>
-</html>
-"""
+        from services.email_layout import render_email, paragraph, info_table, callout, link, esc, text_to_html, signature
+        _rows = [("Name", esc(applicant_name)), ("Email", link("mailto:" + applicant_email, applicant_email))]
+        if resume_link and resume_link != "Not available":
+            _rows.append(("Resume", link(resume_link, "View resume")))
+        _body = (
+            paragraph("Hello,")
+            + paragraph("You have been asked to review a candidate. Please look at the candidate's profile and submit your decision.")
+            + info_table(_rows)
+            + (callout(text_to_html(additional_details), tone="info", title="Additional details") if additional_details else "")
+            + signature("PRISM Recruiting Team")
+        )
+        html_body = render_email(
+            title="Candidate review request",
+            eyebrow="Your decision is needed",
+            body_html=_body,
+            button_text="Submit review decision",
+            button_url=review_link,
+            preheader=f"Please review {applicant_name}",
+            footer_note="You received this because a recruiter asked you to review a candidate on PRISM.",
+        )
         
         # Build plain text email (avoiding backslashes in f-string expressions)
         additional_details_text = ""
@@ -7925,6 +7815,22 @@ async def start_ai_interview(request: StartAIInterviewRequest):
         raise HTTPException(status_code=500, detail="Could not start the interview. Please try again.")
 
 
+async def _interview_instructions_for(feedback: dict) -> str:
+    """Exact instructions the voice AI gets: company settings + JD + resume (+ conversation so far on reconnect)."""
+    from services.realtime_interview import build_interview_instructions
+    ctx = await _load_ai_interview_context(feedback["job_id"], feedback["applicant_email"])
+    return build_interview_instructions(
+        jd_text=ctx["jd_text"],
+        resume_text=ctx["resume_text"],
+        settings=feedback.get("interview_settings"),
+        candidate_name=ctx["candidate_name"],
+        role_name=ctx["role"],
+        company_name=ctx["company"],
+        round_name=feedback.get("round", ""),
+        previous_transcript=feedback.get("transcript") or None,
+    )
+
+
 class RTCConnectRequest(BaseModel):
     session_id: str
     sdp: str
@@ -7957,17 +7863,7 @@ async def ai_interview_rtc_connect(request: RTCConnectRequest):
     if not api_key:
         raise HTTPException(status_code=503, detail="AI interview service is not configured. Please contact the recruiter.")
 
-    ctx = await _load_ai_interview_context(feedback["job_id"], feedback["applicant_email"])
-    instructions = build_interview_instructions(
-        jd_text=ctx["jd_text"],
-        resume_text=ctx["resume_text"],
-        settings=feedback.get("interview_settings"),
-        candidate_name=ctx["candidate_name"],
-        role_name=ctx["role"],
-        company_name=ctx["company"],
-        round_name=feedback.get("round", ""),
-        previous_transcript=feedback.get("transcript") or None,
-    )
+    instructions = await _interview_instructions_for(feedback)
     try:
         answer_sdp, call_id = await create_call(api_key, request.sdp, build_session_config(instructions))
     except RealtimeCallError as e:
@@ -7980,7 +7876,13 @@ async def ai_interview_rtc_connect(request: RTCConnectRequest):
          "$push": {"call_ids": call_id}},
     )
     if call_id:
-        start_sideband_monitor(api_key, call_id, request.session_id, interview_feedback_collection)
+        from services.realtime_interview import normalize_interview_settings
+        _s = normalize_interview_settings(feedback.get("interview_settings"))
+        _started = feedback.get("started_at")
+        _elapsed = ((datetime.utcnow() + timedelta(hours=5, minutes=30)) - _started).total_seconds() if isinstance(_started, datetime) else 0
+        # hard stop: the time limit + 2 minutes grace, counted from the interview start
+        _max_seconds = max(120, int(_s["duration_minutes"] * 60 + 120 - _elapsed))
+        start_sideband_monitor(api_key, call_id, request.session_id, interview_feedback_collection, max_seconds=_max_seconds)
     else:
         print(f"⚠️ No call_id from OpenAI for session {request.session_id}; transcript will not be saved")
     return {"sdp": answer_sdp}
@@ -8417,15 +8319,6 @@ async def complete_ai_interview(
         job_id = feedback.get("job_id")
         email = feedback.get("applicant_email")
 
-        # WebRTC session: give the last transcript lines a moment to arrive, then hang up
-        if feedback.get("call_id"):
-            from services.realtime_interview import hangup_call, stop_sideband_monitor
-            await asyncio.sleep(2.5)
-            api_key = os.getenv("OPENAI_API_KEY")
-            if api_key:
-                await hangup_call(api_key, feedback["call_id"])
-            stop_sideband_monitor(session_id)
-
         await interview_feedback_collection.update_one(
             {"feedback_id": session_id},
             {"$set": {"status": "completed", "completed_at": ist_now}}  # IST
@@ -8493,43 +8386,9 @@ async def complete_ai_interview(
         await _notify_candidate_for_job(job_id, email, "ai_interview_received", round_name=round_name,
                                         name=feedback.get("applicant_name", ""))
 
-        # Run LLM evaluation (JD + transcript -> score + suggestion) and store in feedback
-        transcript_list = feedback.get("transcript") or []
-        jd_text = ""
-        job_for_jd = None
-        for coll in [open_jobs_collection, ongoing_jobs_collection, closed_jobs_collection]:
-            job_for_jd = await coll.find_one({"job_id": job_id})
-            if job_for_jd:
-                break
-        if job_for_jd:
-            jd_text = _read_text_from_static_file_or_s3(static_dir, job_for_jd.get("file_path", ""))
-            if not jd_text:
-                jd_text = f"""Job Role: {job_for_jd.get('role', 'Info not given')}
-Location: {job_for_jd.get('location', 'Info not given')}
-Job Type: {job_for_jd.get('job_type', 'Info not given')}
-Notes: {job_for_jd.get('notes', 'Info not given')}"""
-        llm_eval = await _evaluate_ai_interview_with_llm(jd_text, transcript_list)
-        if llm_eval:
-            await interview_feedback_collection.update_one(
-                {"feedback_id": session_id},
-                {"$set": {"llm_evaluation": llm_eval}}
-            )
-            print(f"✅ AI interview LLM evaluation stored: score={llm_eval.get('score')} for {session_id}")
-
-        # Run face/eye analysis in background (on camera recording)
-        camera_recording_path = feedback.get("camera_recording_path", "")
-        calibration_images = feedback.get("calibration_images", [])
-        camera_live_tracked = feedback.get("camera_live_tracked", False)
-        if camera_recording_path and background_tasks:
-            print(f"[FACE_EYE] 📋 Scheduling background task for session {session_id} (calibration: {len(calibration_images)}, live_tracked: {camera_live_tracked})")
-            background_tasks.add_task(
-                _run_face_eye_analysis,
-                session_id,
-                camera_recording_path,
-                calibration_images,
-                camera_live_tracked,
-            )
-        
+        # Hang up the call, wait for the last transcript lines, score it, run the face check:
+        # all in the background so the candidate's page finishes immediately.
+        asyncio.create_task(_post_interview_processing(session_id))
         print(f"✅ AI interview completed: {session_id} for {email} (job: {job_id})")
         
         return {
@@ -8549,6 +8408,173 @@ Notes: {job_for_jd.get('notes', 'Info not given')}"""
         )
 
 
+async def _post_interview_processing(session_id: str) -> None:
+    """After an AI interview: end the call, let the last transcript lines land, AI-score it, face check."""
+    try:
+        fb = await interview_feedback_collection.find_one({"feedback_id": session_id})
+        if not fb:
+            return
+        if fb.get("call_id"):
+            from services.realtime_interview import hangup_call, stop_sideband_monitor
+            api_key = os.getenv("OPENAI_API_KEY")
+            if api_key:
+                await hangup_call(api_key, fb["call_id"])
+            await asyncio.sleep(4)  # last transcription events arrive on the server-side listener
+            stop_sideband_monitor(session_id)
+        fb = await interview_feedback_collection.find_one({"feedback_id": session_id})
+        job = await _find_job_any_state(fb.get("job_id")) or {}
+        jd_text = await asyncio.to_thread(_read_text_from_static_file_or_s3, static_dir, job.get("file_path", "")) or ""
+        if not jd_text and job:
+            jd_text = _job_fallback_text(job)
+        transcript = fb.get("transcript") or []
+        backup = fb.get("client_transcript") or []
+        if not _has_answers(transcript) and _has_answers(backup):
+            # server-side listener missed it (network issue) -> use the browser's copy so nothing is lost
+            transcript = backup
+            await interview_feedback_collection.update_one(
+                {"feedback_id": session_id}, {"$set": {"transcript": backup, "transcript_source": "browser_backup"}})
+        llm_eval = await _evaluate_ai_interview_with_llm(jd_text, transcript)
+        if llm_eval:
+            await interview_feedback_collection.update_one({"feedback_id": session_id}, {"$set": {"llm_evaluation": llm_eval}})
+        else:
+            note = ("No answers were captured for this interview - please review the recording."
+                    if not any((m.get("role") == "user" and (m.get("text") or "").strip()) for m in transcript)
+                    else "AI scoring was not available (AI service down) - please review the transcript and recording.")
+            await interview_feedback_collection.update_one({"feedback_id": session_id}, {"$set": {"evaluation_note": note}})
+        await _maybe_run_face_check(session_id)
+    except Exception as e:
+        print(f"[post-interview] {session_id}: {e}")
+
+
+class ClientTranscriptRequest(BaseModel):
+    session_id: str
+    lines: List[Dict[str, Any]]
+
+
+@app.post("/api/ai-interview/client-transcript")
+async def save_client_transcript(request: ClientTranscriptRequest):
+    """Backup copy of the transcript as the candidate's browser saw it (used only if the server copy is missing)."""
+    fb = await interview_feedback_collection.find_one({"feedback_id": request.session_id, "type": "ai_interview"}, {"_id": 1})
+    if not fb:
+        raise HTTPException(status_code=404, detail="Interview session not found")
+    clean = []
+    for m in request.lines[:400]:
+        role = m.get("role")
+        text = " ".join(str(m.get("text") or "").split())[:4000]
+        if role in ("user", "assistant") and text:
+            clean.append({"role": role, "text": text, "timestamp": str(m.get("timestamp") or "")[:40]})
+    await interview_feedback_collection.update_one({"feedback_id": request.session_id},
+                                                   {"$set": {"client_transcript": clean, "client_transcript_at": datetime.utcnow()}})
+    return {"success": True, "saved": len(clean)}
+
+
+def _has_answers(transcript: list) -> bool:
+    return any(m.get("role") == "user" and (m.get("text") or "").strip() for m in transcript or [])
+
+
+async def _maybe_run_face_check(session_id: str) -> None:
+    """Face/eye check needs the finished camera recording; runs once, whichever finishes last."""
+    fb = await interview_feedback_collection.find_one({"feedback_id": session_id})
+    if not fb or fb.get("status") != "completed" or not fb.get("camera_recording_path") or fb.get("face_check_started"):
+        return
+    res = await interview_feedback_collection.update_one(
+        {"feedback_id": session_id, "face_check_started": {"$ne": True}}, {"$set": {"face_check_started": True}})
+    if res.modified_count:
+        asyncio.create_task(_run_face_eye_analysis(session_id, fb["camera_recording_path"],
+                                                   fb.get("calibration_images", []), fb.get("camera_live_tracked", False)))
+
+
+# ---------------- Recording upload in pieces (safe even if the tab is closed right after) ----------------
+RECORDING_PARTS_DIR = backend_dir / "recording_parts"
+_RECORDING_KINDS = {"main": ("recording_path", ""), "camera": ("camera_recording_path", "/camera")}
+MAX_PART_BYTES = 40 * 1024 * 1024
+_finalize_locks: Dict[str, asyncio.Lock] = {}
+
+
+@app.post("/api/ai-interview/recording-chunk")
+async def upload_recording_chunk(
+    session_id: str = Form(...),
+    kind: str = Form(...),
+    index: int = Form(...),
+    final: str = Form("false"),
+    file: UploadFile = File(...),
+):
+    """Browser sends the recording every ~15 s while the interview runs; the last piece has final=true."""
+    if kind not in _RECORDING_KINDS or not (0 <= index <= 5000):
+        raise HTTPException(status_code=400, detail="Invalid recording piece")
+    fb = await interview_feedback_collection.find_one({"feedback_id": session_id, "type": "ai_interview"}, {"_id": 1})
+    if not fb:
+        raise HTTPException(status_code=404, detail="Interview session not found")
+    data = await file.read()
+    if len(data) > MAX_PART_BYTES:
+        raise HTTPException(status_code=413, detail="Recording piece too large")
+    folder = RECORDING_PARTS_DIR / session_id / kind
+    folder.mkdir(parents=True, exist_ok=True)
+    if data:
+        (folder / f"{index:06d}.part").write_bytes(data)
+    if final.lower() in ("1", "true", "yes"):
+        (folder / "FINAL").write_text(str(index))
+        asyncio.create_task(_finalize_recording(session_id, kind))
+    return {"success": True, "received": index}
+
+
+async def _finalize_recording(session_id: str, kind: str) -> bool:
+    """Join the pieces in order, upload to S3 (with retries), save the link, clean up."""
+    lock = _finalize_locks.setdefault(f"{session_id}:{kind}", asyncio.Lock())
+    async with lock:
+        folder = RECORDING_PARTS_DIR / session_id / kind
+        parts = sorted(folder.glob("*.part")) if folder.exists() else []
+        if not parts:
+            return False
+        fb = await interview_feedback_collection.find_one({"feedback_id": session_id})
+        if not fb:
+            return False
+        data = b"".join(p.read_bytes() for p in parts)
+        field, sub = _RECORDING_KINDS[kind]
+        email_safe = str(fb.get("applicant_email", "")).replace("@", "_at_")
+        url = None
+        for attempt in range(4):
+            try:
+                url = await asyncio.to_thread(upload_bytes_to_s3, data, f"interviews/{fb.get('job_id')}/{email_safe}{sub}",
+                                              ".webm", "video/webm")
+                break
+            except Exception as e:
+                print(f"[recording] upload attempt {attempt + 1} failed for {session_id}/{kind}: {e}")
+                await asyncio.sleep([2, 5, 15, 30][attempt])
+        if not url:
+            return False  # pieces stay on disk; the sweeper retries later
+        await interview_feedback_collection.update_one(
+            {"feedback_id": session_id},
+            {"$set": {field: url, f"{field}_bytes": len(data), f"{field}_parts": len(parts), "updated_at": datetime.utcnow()}})
+        if kind == "main":
+            await job_applied_collection.update_one(
+                {"job_id": fb.get("job_id"), "email": fb.get("applicant_email")},
+                {"$set": {"previous_rounds.$[r].recording_path": url}},
+                array_filters=[{"r.feedback_id": session_id}])
+        shutil.rmtree(folder, ignore_errors=True)
+        print(f"[recording] {session_id}/{kind}: {len(parts)} pieces, {len(data)} bytes -> S3")
+    if kind == "camera":
+        await _maybe_run_face_check(session_id)
+    return True
+
+
+async def _recording_sweeper() -> None:
+    """Finish uploads whose 'final' piece never came (tab closed, network lost): after 10 quiet minutes."""
+    while True:
+        try:
+            if RECORDING_PARTS_DIR.exists():
+                for sess in RECORDING_PARTS_DIR.iterdir():
+                    for kind_dir in (sess.iterdir() if sess.is_dir() else []):
+                        files = list(kind_dir.glob("*"))
+                        newest = max((f.stat().st_mtime for f in files), default=0)
+                        idle = int(os.getenv("RECORDING_SWEEP_IDLE_SECONDS", "600"))
+                        if files and (_time.time() - newest > idle or (kind_dir / "FINAL").exists() and _time.time() - newest > min(idle, 120)):
+                            await _finalize_recording(sess.name, kind_dir.name)
+        except Exception as e:
+            print(f"[recording] sweeper error: {e}")
+        await asyncio.sleep(int(os.getenv("RECORDING_SWEEP_INTERVAL_SECONDS", "120")))
+
+
 @app.get("/api/interview-feedback/{feedback_id}")
 async def get_interview_feedback(
     feedback_id: str,
@@ -8566,6 +8592,8 @@ async def get_interview_feedback(
                 detail="Interview feedback not found"
             )
         
+        # Only the company that owns the job may see transcripts / scores
+        await _require_org_job(feedback.get("job_id"), current_user)
         # Convert ObjectId to string for JSON serialization
         if '_id' in feedback:
             feedback['_id'] = str(feedback['_id'])

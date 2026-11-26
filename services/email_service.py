@@ -9,6 +9,10 @@ from email.mime.base import MIMEBase
 from email import encoders
 from string import Template
 from dotenv import load_dotenv
+from services.email_layout import (
+    render_email, esc, paragraph, section_heading, info_table, callout, bullet_list,
+    button_row, link_fallback, link, code_box, signature, text_to_html,
+)
 
 # Load environment variables - explicitly set path to backend/.env
 backend_dir = Path(__file__).parent.parent
@@ -133,245 +137,37 @@ def get_email_template():
     """
     Get the HTML email template for demo requests
     """
-    return """<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>PRISM Demo Request</title>
-    <style>
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: #111827;
-            margin: 0;
-            padding: 40px 20px;
-        }
-        .container {
-            max-width: 680px;
-            margin: 0 auto;
-            background-color: #ffffff;
-            border-radius: 20px;
-            overflow: hidden;
-            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-        }
-        .header {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: #ffffff;
-            padding: 40px 32px;
-            text-align: center;
-            position: relative;
-        }
-        .header-icon {
-            width: 70px;
-            height: 70px;
-            background: rgba(255, 255, 255, 0.2);
-            border-radius: 18px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            margin: 0 auto 20px;
-            font-size: 36px;
-            backdrop-filter: blur(10px);
-        }
-        .header h1 {
-            margin: 0 0 8px 0;
-            font-size: 28px;
-            font-weight: 800;
-            letter-spacing: -0.5px;
-        }
-        .header p {
-            margin: 0;
-            font-size: 15px;
-            opacity: 0.95;
-            font-weight: 500;
-        }
-        .content {
-            padding: 36px 32px;
-        }
-        .content p {
-            margin: 0 0 16px;
-            font-size: 15px;
-            line-height: 1.7;
-            color: #374151;
-        }
-        .content p.greeting {
-            font-size: 16px;
-            font-weight: 600;
-            color: #111827;
-            margin-bottom: 20px;
-        }
-        .details-box {
-            background: linear-gradient(to bottom right, #f8fafc, #f1f5f9);
-            border: 2px solid #e5e7eb;
-            border-radius: 16px;
-            margin: 28px 0;
-            overflow: hidden;
-        }
-        .details-header {
-            background: linear-gradient(to right, #667eea, #764ba2);
-            color: white;
-            padding: 14px 20px;
-            font-weight: 700;
-            font-size: 15px;
-            letter-spacing: 0.3px;
-        }
-        table {
-            width: 100%;
-            border-collapse: collapse;
-        }
-        tr {
-            border-bottom: 1px solid #e5e7eb;
-            transition: background 0.2s;
-        }
-        tr:last-child {
-            border-bottom: none;
-        }
-        tr:hover {
-            background-color: #f9fafb;
-        }
-        td {
-            padding: 16px 20px;
-            vertical-align: top;
-            font-size: 14px;
-        }
-        td.label {
-            font-weight: 700;
-            color: #1f2937;
-            width: 200px;
-            position: relative;
-        }
-        td.label:before {
-            content: '•';
-            color: #667eea;
-            font-weight: bold;
-            display: inline-block;
-            width: 1em;
-            margin-left: -1em;
-            position: absolute;
-            left: 8px;
-        }
-        td.value {
-            color: #4b5563;
-            font-weight: 500;
-        }
-        a {
-            color: #667eea;
-            text-decoration: none;
-            font-weight: 600;
-            transition: color 0.2s;
-        }
-        a:hover {
-            color: #764ba2;
-            text-decoration: underline;
-        }
-        .action-note {
-            background: linear-gradient(to right, #dbeafe, #e0e7ff);
-            border-left: 4px solid #3b82f6;
-            padding: 16px 20px;
-            border-radius: 8px;
-            margin: 24px 0;
-        }
-        .action-note p {
-            margin: 0;
-            color: #1e40af;
-            font-weight: 600;
-            font-size: 14px;
-        }
-        .signature {
-            margin-top: 32px;
-            padding-top: 20px;
-            border-top: 2px solid #e5e7eb;
-        }
-        .signature p {
-            margin: 4px 0;
-            color: #1f2937;
-        }
-        .footer {
-            padding: 24px 32px;
-            border-top: 2px solid #e5e7eb;
-            font-size: 13px;
-            color: #6b7280;
-            text-align: center;
-            background: linear-gradient(to bottom, #f9fafb, #f3f4f6);
-        }
-        .footer a {
-            color: #667eea;
-            font-weight: 600;
-        }
-        strong {
-            font-weight: 700;
-            color: #111827;
-        }
-        .emoji {
-            font-size: 20px;
-            margin-right: 8px;
-        }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="header">
-            <div class="header-icon">🎯</div>
-            <h1>PRISM Demo Request</h1>
-            <p>New Platform Demo Request Received</p>
-        </div>
-        <div class="content">
-            <p class="greeting">👋 Hi Team,</p>
-            <p>We've received a new demo request for the <strong>Prism Platform</strong>. Please review the requester details below and prepare the demo accordingly.</p>
-            
-            <div class="details-box">
-                <div class="details-header">📋 Requester Information</div>
-                <table>
-                    <tr>
-                        <td class="label">Name</td>
-                        <td class="value">${name}</td>
-                    </tr>
-                    <tr>
-                        <td class="label">Email</td>
-                        <td class="value"><a href="mailto:${email}">${email}</a></td>
-                    </tr>
-                    <tr>
-                        <td class="label">Phone</td>
-                        <td class="value">${phone}</td>
-                    </tr>
-                    <tr>
-                        <td class="label">Company / Organization</td>
-                        <td class="value">${companyName}</td>
-                    </tr>
-                    <tr>
-                        <td class="label">Position</td>
-                        <td class="value">${position}</td>
-                    </tr>
-                    <tr>
-                        <td class="label">Preferred Date & Time</td>
-                        <td class="value">${date}, ${time}</td>
-                    </tr>
-                    <tr>
-                        <td class="label">Additional Notes</td>
-                        <td class="value">${comments}</td>
-                    </tr>
-                </table>
-            </div>
-            
-            <div class="action-note">
-                <p>⚡ Action Required: Please evaluate the request and prepare the demo. Confirm scheduling in reply to this thread.</p>
-            </div>
-            
-            <div class="signature">
-                <p><strong>Best regards,</strong></p>
-                <p><strong style="color: #667eea; font-size: 16px;">PRISM</strong></p>
-                <p style="color: #6b7280; font-size: 13px;">APEXNEURAL</p>
-            </div>
-        </div>
-        
-        <div class="footer">
-            <p style="margin: 0 0 8px 0;">This message was sent to the PRISM team.</p>
-            <p style="margin: 0;">Need help? Contact <a href="mailto:support@apexneural.cloud">support@apexneural.cloud</a></p>
-        </div>
-    </div>
-</body>
-</html>"""
+    body = (
+        paragraph("Hi Team,")
+        + paragraph(
+            "We've received a new demo request for the <strong>Prism Platform</strong>. "
+            "Please review the requester details below and prepare the demo accordingly."
+        )
+        + info_table([
+            ("Name", "${name}"),
+            ("Email", '<a href="mailto:${email}" style="color:#2563eb;text-decoration:underline;">${email}</a>'),
+            ("Phone", "${phone}"),
+            ("Company / Organization", "${companyName}"),
+            ("Position", "${position}"),
+            ("Preferred date & time", "${date}, ${time}"),
+            ("Additional notes", "${comments}"),
+        ])
+        + callout(
+            "Please evaluate the request and prepare the demo. Confirm scheduling in reply to this thread.",
+            tone="info",
+            title="Action required",
+        )
+        + signature("PRISM - ApexNeural")
+    )
+    html = render_email(
+        title="New demo request",
+        eyebrow="Demo request",
+        body_html=body,
+        preheader="A new PRISM platform demo request has been received.",
+        footer_note="You received this because you are on the PRISM team list for demo requests. Need help? support@apexneural.cloud",
+    )
+    # The result is used with string.Template: escape any literal '$' outside our placeholders
+    return html.replace("$", "$$").replace("$${", "${")
 
 
 def send_demo_request_email(
@@ -452,21 +248,21 @@ def send_demo_request_email(
     # Get email template
     html_template = get_email_template()
     
-    # Replace placeholders in template using Template to avoid CSS brace conflicts
+    # Replace placeholders in template using Template; every value is HTML-escaped first
     html_content = Template(html_template).substitute(
-        name=name,
-        email=email,
-        phone=phone,
-        companyName=company_name,
-        position=position,
-        date=date,
-        time=time,
-        comments=comments if comments else "Info not given"
+        name=esc(name),
+        email=esc(email),
+        phone=esc(phone),
+        companyName=esc(company_name),
+        position=esc(position),
+        date=esc(date),
+        time=esc(time),
+        comments=esc(comments) if comments else "Info not given"
     )
     
     # Create plain text version
     plain_text = f"""
-PRISM — Demo Request
+PRISM - Demo Request
 
 Hi Team,
 
@@ -539,201 +335,31 @@ async def send_otp_email(email: str, otp: str, purpose: str = "signup"):
     
     purpose_text = "verify your email" if purpose == "signup" else "reset your password"
     
-    html_content = f"""
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>PRISM OTP Verification</title>
-    <style>
-        body {{
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            margin: 0;
-            padding: 40px 20px;
-            color: #111827;
-        }}
-        .container {{
-            max-width: 640px;
-            margin: 0 auto;
-            background-color: #ffffff;
-            border-radius: 20px;
-            overflow: hidden;
-            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-        }}
-        .header {{
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: #ffffff;
-            padding: 40px 32px;
-            text-align: center;
-            position: relative;
-        }}
-        .header-icon {{
-            width: 80px;
-            height: 80px;
-            background: rgba(255, 255, 255, 0.2);
-            border-radius: 20px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            margin: 0 auto 20px;
-            font-size: 42px;
-            backdrop-filter: blur(10px);
-        }}
-        .header h1 {{
-            margin: 0 0 8px 0;
-            font-size: 32px;
-            font-weight: 800;
-            letter-spacing: -0.5px;
-        }}
-        .header p {{
-            margin: 0;
-            font-size: 15px;
-            opacity: 0.95;
-            font-weight: 500;
-        }}
-        .content {{
-            padding: 40px 36px;
-        }}
-        .content h2 {{
-            margin: 0 0 24px 0;
-            font-size: 24px;
-            font-weight: 700;
-            color: #111827;
-            text-align: center;
-        }}
-        .content p {{
-            margin: 0 0 18px 0;
-            font-size: 15px;
-            line-height: 1.7;
-            color: #4b5563;
-        }}
-        .content p.greeting {{
-            font-size: 16px;
-            font-weight: 600;
-            color: #111827;
-        }}
-        .otp-box {{
-            background: linear-gradient(135deg, #f0f7ff 0%, #e0f2fe 100%);
-            border: 3px solid #667eea;
-            border-radius: 20px;
-            padding: 40px 24px;
-            text-align: center;
-            margin: 32px 0;
-            box-shadow: 0 8px 24px rgba(102, 126, 234, 0.15);
-        }}
-        .otp-label {{
-            margin: 0 0 20px 0;
-            color: #1f2937;
-            font-size: 15px;
-            font-weight: 600;
-            text-transform: uppercase;
-            letter-spacing: 1px;
-        }}
-        .otp-code {{
-            font-size: 48px;
-            font-weight: 800;
-            color: #667eea;
-            letter-spacing: 16px;
-            margin: 20px 0;
-            font-family: 'SF Mono', 'Monaco', 'Courier New', monospace;
-            text-shadow: 0 2px 4px rgba(102, 126, 234, 0.2);
-        }}
-        .otp-validity {{
-            margin: 20px 0 0 0;
-            color: #6b7280;
-            font-size: 14px;
-            font-weight: 600;
-            background: white;
-            padding: 10px 20px;
-            border-radius: 20px;
-            display: inline-block;
-        }}
-        .warning-box {{
-            background: linear-gradient(to right, #fef2f2, #fee2e2);
-            border-left: 4px solid #ef4444;
-            padding: 18px 20px;
-            margin: 28px 0;
-            border-radius: 12px;
-            box-shadow: 0 4px 12px rgba(239, 68, 68, 0.1);
-        }}
-        .warning-box p {{
-            margin: 0;
-            color: #991b1b;
-            font-size: 14px;
-            font-weight: 600;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }}
-        .info-note {{
-            background: linear-gradient(to right, #f0fdf4, #dcfce7);
-            border-left: 4px solid #22c55e;
-            padding: 16px 20px;
-            border-radius: 12px;
-            margin: 20px 0;
-        }}
-        .info-note p {{
-            margin: 0;
-            color: #166534;
-            font-size: 14px;
-            font-weight: 500;
-        }}
-        .footer {{
-            background: linear-gradient(to bottom, #f9fafb, #f3f4f6);
-            padding: 28px 32px;
-            text-align: center;
-            font-size: 13px;
-            color: #6b7280;
-            border-top: 2px solid #e5e7eb;
-        }}
-        .footer p {{
-            margin: 6px 0;
-        }}
-        .footer strong {{
-            color: #667eea;
-            font-size: 15px;
-        }}
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="header">
-            <div class="header-icon">🔐</div>
-            <h1>PRISM</h1>
-            <p>Secure Authentication</p>
-        </div>
-        <div class="content">
-            <h2>Your Verification Code</h2>
-            <p class="greeting">👋 Hello,</p>
-            <p>You requested to {purpose_text}. Please use the following verification code to complete your request securely:</p>
-            
-            <div class="otp-box">
-                <p class="otp-label">🔑 Your OTP Code</p>
-                <div class="otp-code">{otp}</div>
-                <p class="otp-validity">⏰ Valid for 10 minutes only</p>
-            </div>
-            
-            <div class="info-note">
-                <p>✅ Enter this code in the verification form to proceed with your request.</p>
-            </div>
-            
-            <div class="warning-box">
-                <p><span style="font-size: 18px;">⚠️</span> <strong>Security Notice:</strong> Never share this code with anyone. PRISM staff will never ask for your OTP.</p>
-            </div>
-            
-            <p style="color: #9ca3af; font-size: 13px; text-align: center; margin-top: 24px;">If you didn't request this code, please ignore this email or contact our support team if you have concerns about your account security.</p>
-        </div>
-        <div class="footer">
-            <p><strong>© 2024 PRISM</strong> - APEXNEURAL</p>
-            <p style="margin-top: 12px;">This is an automated message. Please do not reply to this email.</p>
-        </div>
-    </div>
-</body>
-</html>
-"""
-    
+    safe_purpose = esc(purpose_text)
+    body = (
+        paragraph("Hello,")
+        + paragraph(f"You requested to {safe_purpose}. Use the verification code below to complete your request:")
+        + code_box(otp)
+        + paragraph("This code is valid for <strong>10 minutes</strong>. Enter it in the verification form to proceed.")
+        + callout(
+            "Never share this code with anyone. PRISM staff will never ask for your OTP.",
+            tone="warning",
+            title="Security notice",
+        )
+        + paragraph(
+            "If you didn't request this code, please ignore this email or contact our support team "
+            "if you have concerns about your account security.",
+            muted=True, size=13, margin="8px 0 0",
+        )
+    )
+    html_content = render_email(
+        title="Your verification code" if purpose == "signup" else "Reset your password",
+        eyebrow="Secure sign-in",
+        body_html=body,
+        preheader=f"Your PRISM verification code is {otp}. It expires in 10 minutes.",
+        footer_note="You received this because someone requested a verification code for this email address on PRISM. This is an automated message, please do not reply.",
+    )
+
     plain_text = f"""
 PRISM - Email Verification
 
@@ -747,11 +373,11 @@ This code is valid for 10 minutes.
 
 Enter this code in the verification form to proceed.
 
-⚠️ Security Notice: Never share this code with anyone. PRISM staff will never ask for your OTP.
+Security Notice: Never share this code with anyone. PRISM staff will never ask for your OTP.
 
 If you didn't request this code, please ignore this email or contact support if you have concerns.
 
-© 2024 PRISM - APEXNEURAL
+Sent by PRISM - ApexNeural
 This is an automated message. Please do not reply to this email.
 """
     
@@ -795,7 +421,7 @@ def send_email_with_attachment(to_email: str, subject: str, html_content: str, a
             encoders.encode_base64(part)
             part.add_header(
                 "Content-Disposition",
-                f"attachment; filename= {attachment_name or os.path.basename(attachment_path)}"
+                f'attachment; filename="{attachment_name or os.path.basename(attachment_path)}"'
             )
             msg.attach(part)
     
@@ -838,7 +464,7 @@ def send_email_with_attachments(to_email: str, subject: str, html_content: str, 
                 encoders.encode_base64(part)
                 part.add_header(
                     "Content-Disposition",
-                    f"attachment; filename= {attachment_name}"
+                    f'attachment; filename="{attachment_name}"'
                 )
                 msg.attach(part)
     
@@ -882,189 +508,49 @@ async def send_interview_confirmation_emails(
     """
     try:
         # Build conditional HTML parts
-        meeting_link_html = ""
-        location_html = ""
-        join_button_html = ""
+        safe_name = esc(applicant_name)
+        safe_round = esc(round_name)
+        safe_org = esc(org_name)
+        location_rows = []
+        join_buttons = []
         instruction_text = "arrive at the location"
-        
+
         if location_type == "online":
-            meeting_link_html = f'<p><strong>Location:</strong> Online</p><p><strong>Meeting Link:</strong> <a href="{meeting_link}">{meeting_link}</a></p>'
-            join_button_html = f'<div style="text-align: center;"><a href="{meeting_link}" class="button">Join Meeting</a></div>'
+            location_rows.append(("Location", "Online"))
+            if meeting_link:
+                location_rows.append(("Meeting link", link(meeting_link)))
+                join_buttons.append(("Join meeting", meeting_link, "primary"))
             instruction_text = "join the meeting"
         elif location_type == "offline":
-            location_html = f'<p><strong>Location:</strong> Offline</p>'
+            location_rows.append(("Location", "Offline"))
             if location:
-                location_html += f'<p><strong>Interview Address:</strong> {location}</p>'
+                location_rows.append(("Interview address", esc(location)))
             # For offline interviews, still include meeting link and feedback form
             if meeting_link:
-                meeting_link_html = f'<p><strong>Meeting Link (Backup/Virtual Option):</strong> <a href="{meeting_link}">{meeting_link}</a></p>'
-                join_button_html = f'<div style="text-align: center;"><a href="{meeting_link}" class="button">Join Meeting (Backup)</a></div>'
+                location_rows.append(("Meeting link (backup / virtual option)", link(meeting_link)))
+                join_buttons.append(("Join meeting (backup)", meeting_link, "primary"))
             instruction_text = "arrive at the location"
-        
+
         # Send email to applicant
-        applicant_html = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <style>
-                body {{ 
-                    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif;
-                    line-height: 1.6; 
-                    color: #111827;
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    margin: 0;
-                    padding: 40px 20px;
-                }}
-                .container {{ 
-                    max-width: 640px; 
-                    margin: 0 auto; 
-                    background: #ffffff;
-                    border-radius: 20px;
-                    overflow: hidden;
-                    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-                }}
-                .header {{ 
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white; 
-                    padding: 40px 32px; 
-                    text-align: center;
-                }}
-                .header-icon {{
-                    width: 70px;
-                    height: 70px;
-                    background: rgba(255, 255, 255, 0.2);
-                    border-radius: 18px;
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    margin: 0 auto 20px;
-                    font-size: 36px;
-                    backdrop-filter: blur(10px);
-                }}
-                .header h2 {{
-                    margin: 0;
-                    font-size: 28px;
-                    font-weight: 800;
-                    letter-spacing: -0.5px;
-                }}
-                .content {{ 
-                    background: #ffffff; 
-                    padding: 36px 32px;
-                }}
-                .content p {{
-                    margin: 0 0 16px 0;
-                    font-size: 15px;
-                    line-height: 1.7;
-                    color: #4b5563;
-                }}
-                .content p.greeting {{
-                    font-size: 16px;
-                    font-weight: 600;
-                    color: #111827;
-                    margin-bottom: 20px;
-                }}
-                .details-box {{
-                    background: linear-gradient(to bottom right, #f0f7ff, #e0f2fe);
-                    padding: 24px;
-                    border-radius: 16px;
-                    margin: 28px 0;
-                    border: 2px solid #667eea;
-                    box-shadow: 0 4px 12px rgba(102, 126, 234, 0.1);
-                }}
-                .details-box p {{
-                    margin: 12px 0;
-                    font-size: 15px;
-                    color: #1f2937;
-                    display: flex;
-                    align-items: center;
-                    gap: 10px;
-                }}
-                .details-box strong {{
-                    font-weight: 700;
-                    color: #111827;
-                    min-width: 80px;
-                }}
-                .button {{ 
-                    display: inline-block; 
-                    padding: 16px 36px; 
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white; 
-                    text-decoration: none; 
-                    border-radius: 12px; 
-                    margin: 24px 0;
-                    font-weight: 700;
-                    font-size: 16px;
-                    box-shadow: 0 6px 20px rgba(102, 126, 234, 0.4);
-                    transition: all 0.3s;
-                }}
-                .button:hover {{
-                    transform: translateY(-2px);
-                    box-shadow: 0 8px 25px rgba(102, 126, 234, 0.5);
-                }}
-                .info-box {{
-                    background: linear-gradient(to right, #d1fae5, #a7f3d0);
-                    border-left: 4px solid #10b981;
-                    padding: 16px 20px;
-                    border-radius: 12px;
-                    margin: 24px 0;
-                }}
-                .info-box p {{
-                    margin: 0;
-                    color: #065f46;
-                    font-weight: 600;
-                    font-size: 14px;
-                }}
-                .footer {{
-                    background: linear-gradient(to bottom, #f9fafb, #f3f4f6);
-                    padding: 24px 32px;
-                    text-align: center;
-                    border-top: 2px solid #e5e7eb;
-                }}
-                .footer p {{
-                    margin: 6px 0;
-                    color: #6b7280;
-                    font-size: 13px;
-                }}
-            </style>
-        </head>
-        <body>
-            <div class="container">
-                <div class="header">
-                    <div class="header-icon">📅</div>
-                    <h2>Interview Scheduled</h2>
-                    <p style="margin: 8px 0 0 0; opacity: 0.95; font-size: 15px;">Your interview has been confirmed</p>
-                </div>
-                <div class="content">
-                    <p class="greeting">👋 Dear {applicant_name},</p>
-                    <p>Great news! Your interview for <strong>{round_name}</strong> at <strong>{org_name}</strong> has been successfully scheduled.</p>
-                    <div class="details-box">
-                        <p><strong>📅 Date:</strong> {interview_date}</p>
-                        <p><strong>⏰ Time:</strong> {interview_time}</p>
-                        {location_html}
-                        {meeting_link_html}
-                    </div>
-                    <div style="text-align: center;">
-                        {join_button_html}
-                    </div>
-                    <div class="info-box">
-                        <p>📎 Please {instruction_text} on time. The job description is attached for your reference.</p>
-                    </div>
-                    <p style="margin-top: 32px; padding-top: 24px; border-top: 2px solid #e5e7eb;">
-                        <strong>Best regards,</strong><br>
-                        <strong style="color: #667eea; font-size: 16px;">{org_name} Team</strong>
-                    </p>
-                </div>
-                <div class="footer">
-                    <p><strong>© 2024 PRISM</strong> - APEXNEURAL</p>
-                    <p>This is an automated message. Please do not reply to this email.</p>
-                </div>
-            </div>
-        </body>
-        </html>
-        """
-        
+        applicant_body = (
+            paragraph(f"Dear {safe_name},")
+            + paragraph(
+                f"Great news! Your interview for <strong>{safe_round}</strong> at <strong>{safe_org}</strong> "
+                "has been successfully scheduled."
+            )
+            + info_table([("Date", esc(interview_date)), ("Time", esc(interview_time))] + location_rows)
+            + (button_row(join_buttons) if join_buttons else "")
+            + callout(f"Please {instruction_text} on time. The job description is attached for your reference.", tone="info")
+            + signature(f"{safe_org} Team")
+        )
+        applicant_html = render_email(
+            title="Your interview is scheduled",
+            eyebrow="Interview confirmed",
+            body_html=applicant_body,
+            preheader=f"{round_name} at {org_name} on {interview_date}, {interview_time}.",
+            footer_note=f"You received this because you applied for a role at {org_name} through PRISM.",
+        )
+
         send_email_with_attachment(
             to_email=applicant_email,
             subject=f"Interview Scheduled - {round_name} at {org_name}",
@@ -1072,33 +558,31 @@ async def send_interview_confirmation_emails(
             attachment_path=jd_file_path,
             attachment_name="Job_Description.pdf"
         )
-        
+
         # Build conditional HTML for interviewer email
-        interviewer_meeting_link_html = ""
-        interviewer_location_html = ""
-        feedback_form_section = ""
-        
+        interviewer_location_rows = []
         if location_type == "online" and meeting_link:
-            interviewer_meeting_link_html = f'<p><strong>Location:</strong> Online</p><p><strong>Meeting Link:</strong> <a href="{meeting_link}">{meeting_link}</a></p>'
+            interviewer_location_rows += [("Location", "Online"), ("Meeting link", link(meeting_link))]
         elif location_type == "offline":
-            interviewer_location_html = f'<p><strong>Location:</strong> Offline</p>'
+            interviewer_location_rows.append(("Location", "Offline"))
             if location:
-                interviewer_location_html += f'<p><strong>Interview Address:</strong> {location}</p>'
+                interviewer_location_rows.append(("Interview address", esc(location)))
             # For offline interviews, still include meeting link
             if meeting_link:
-                interviewer_meeting_link_html = f'<p><strong>Meeting Link (Backup/Virtual Option):</strong> <a href="{meeting_link}">{meeting_link}</a></p>'
-        
+                interviewer_location_rows.append(("Meeting link (backup / virtual option)", link(meeting_link)))
+
+        feedback_form_section = ""
         if feedback_form_link:
-            feedback_form_section = f"""
-                    <div class="feedback-section">
-                        <p style="margin: 0 0 12px 0; font-size: 16px; font-weight: 700; color: #1e40af;">📝 Interview Feedback Required</p>
-                        <p style="margin: 0 0 16px 0; color: #1e40af; font-size: 14px;">After conducting the interview, please fill out the feedback form to complete the evaluation process:</p>
-                        <div style="text-align: center;">
-                            <a href="{feedback_form_link}" class="feedback-button">📋 Fill Feedback Form</a>
-                        </div>
-                        <p style="margin: 16px 0 0 0; font-size: 12px; color: #1e40af; text-align: center; font-weight: 500;"><strong>Note:</strong> This form can only be submitted once. Please ensure all information is accurate before submitting.</p>
-                    </div>
-            """
+            feedback_form_section = (
+                section_heading("Interview feedback required")
+                + paragraph("After conducting the interview, please fill out the feedback form to complete the evaluation process.")
+                + button_row([("Fill feedback form", feedback_form_link, "primary")])
+                + paragraph(
+                    "<strong>Note:</strong> This form can only be submitted once. "
+                    "Please ensure all information is accurate before submitting.",
+                    muted=True, size=13,
+                )
+            )
 
         # Previous rounds / first round section for interviewer (always show)
         section_content = (previous_rounds_section or "").strip()
@@ -1106,190 +590,39 @@ async def send_interview_confirmation_emails(
             section_content = "<p style=\"margin: 0;\"><strong>Previous rounds:</strong> This is the first round.</p>"
         transcript_note = ""
         if transcript_url:
-            transcript_note = f'<p style="margin: 12px 0 0 0; font-size: 14px; color: #166534;"><strong>An AI interview was conducted.</strong> <a href="{transcript_url}">View transcript</a>.</p>'
+            transcript_note = (
+                '<p style="margin: 12px 0 0 0; font-size: 14px;"><strong>An AI interview was conducted.</strong> '
+                f'{link(transcript_url, "View transcript")}.</p>'
+            )
         elif transcript_attachment_path and os.path.exists(transcript_attachment_path):
-            transcript_note = '<p style="margin: 12px 0 0 0; font-size: 14px; color: #166534;"><strong>An AI interview was conducted.</strong> The transcript is attached to this email.</p>'
-        previous_rounds_block = f"""
-                    <div class="details-box" style="margin-top: 16px;">
-                        <h3 style="margin: 0 0 12px 0; font-size: 16px; color: #1e40af;">📋 Previous Rounds</h3>
-                        {section_content}
-                        {transcript_note}
-                    </div>
-            """
+            transcript_note = '<p style="margin: 12px 0 0 0; font-size: 14px;"><strong>An AI interview was conducted.</strong> The transcript is attached to this email.</p>'
+        previous_rounds_block = (
+            section_heading("Previous rounds")
+            + callout(f"{section_content}{transcript_note}", tone="neutral")
+        )
 
         # Send email to interviewers
-        interviewer_html = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <style>
-                body {{ 
-                    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif;
-                    line-height: 1.6; 
-                    color: #111827;
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    margin: 0;
-                    padding: 40px 20px;
-                }}
-                .container {{ 
-                    max-width: 640px; 
-                    margin: 0 auto; 
-                    background: #ffffff;
-                    border-radius: 20px;
-                    overflow: hidden;
-                    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-                }}
-                .header {{ 
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white; 
-                    padding: 40px 32px; 
-                    text-align: center;
-                }}
-                .header-icon {{
-                    width: 70px;
-                    height: 70px;
-                    background: rgba(255, 255, 255, 0.2);
-                    border-radius: 18px;
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    margin: 0 auto 20px;
-                    font-size: 36px;
-                    backdrop-filter: blur(10px);
-                }}
-                .header h2 {{
-                    margin: 0;
-                    font-size: 28px;
-                    font-weight: 800;
-                    letter-spacing: -0.5px;
-                }}
-                .content {{ 
-                    background: #ffffff; 
-                    padding: 36px 32px;
-                }}
-                .content p {{
-                    margin: 0 0 16px 0;
-                    font-size: 15px;
-                    line-height: 1.7;
-                    color: #4b5563;
-                }}
-                .content p.greeting {{
-                    font-size: 16px;
-                    font-weight: 600;
-                    color: #111827;
-                    margin-bottom: 20px;
-                }}
-                .details-box {{
-                    background: linear-gradient(to bottom right, #f0f7ff, #e0f2fe);
-                    padding: 24px;
-                    border-radius: 16px;
-                    margin: 28px 0;
-                    border: 2px solid #667eea;
-                    box-shadow: 0 4px 12px rgba(102, 126, 234, 0.1);
-                }}
-                .details-box p {{
-                    margin: 12px 0;
-                    font-size: 15px;
-                    color: #1f2937;
-                    display: flex;
-                    align-items: center;
-                    gap: 10px;
-                }}
-                .details-box strong {{
-                    font-weight: 700;
-                    color: #111827;
-                    min-width: 100px;
-                }}
-                .feedback-section {{
-                    background: linear-gradient(to right, #e0f2fe, #dbeafe);
-                    border-left: 4px solid #3b82f6;
-                    padding: 20px 24px;
-                    border-radius: 12px;
-                    margin: 24px 0;
-                    box-shadow: 0 4px 12px rgba(59, 130, 246, 0.1);
-                }}
-                .feedback-button {{
-                    display: inline-block;
-                    padding: 14px 32px;
-                    background: linear-gradient(135deg, #3b82f6 0%, #2563eb 100%);
-                    color: white;
-                    text-decoration: none;
-                    border-radius: 12px;
-                    font-weight: 700;
-                    font-size: 15px;
-                    box-shadow: 0 6px 20px rgba(59, 130, 246, 0.4);
-                    transition: all 0.3s;
-                    text-align: center;
-                    margin: 12px 0;
-                }}
-                .feedback-button:hover {{
-                    transform: translateY(-2px);
-                    box-shadow: 0 8px 25px rgba(59, 130, 246, 0.5);
-                }}
-                .attachments-note {{
-                    background: linear-gradient(to right, #f0fdf4, #dcfce7);
-                    border-left: 4px solid #22c55e;
-                    padding: 16px 20px;
-                    border-radius: 12px;
-                    margin: 24px 0;
-                }}
-                .attachments-note p {{
-                    margin: 0;
-                    color: #166534;
-                    font-weight: 600;
-                    font-size: 14px;
-                }}
-                .footer {{
-                    background: linear-gradient(to bottom, #f9fafb, #f3f4f6);
-                    padding: 24px 32px;
-                    text-align: center;
-                    border-top: 2px solid #e5e7eb;
-                }}
-                .footer p {{
-                    margin: 6px 0;
-                    color: #6b7280;
-                    font-size: 13px;
-                }}
-            </style>
-        </head>
-        <body>
-            <div class="container">
-                <div class="header">
-                    <div class="header-icon">👨‍💼</div>
-                    <h2>Interview Scheduled</h2>
-                    <p style="margin: 8px 0 0 0; opacity: 0.95; font-size: 15px;">You've been assigned as an interviewer</p>
-                </div>
-                <div class="content">
-                    <p class="greeting">👋 Hello,</p>
-                    <p>An interview has been scheduled and assigned to you for review. Please find the details below:</p>
-                    <div class="details-box">
-                        <p><strong>👤 Candidate:</strong> {applicant_name}</p>
-                        <p><strong>🎯 Round:</strong> {round_name}</p>
-                        <p><strong>📅 Date:</strong> {interview_date}</p>
-                        <p><strong>⏰ Time:</strong> {interview_time}</p>
-                        {interviewer_location_html}
-                        {interviewer_meeting_link_html}
-                    </div>
-                    {previous_rounds_block}
-                    {feedback_form_section}
-                    <div class="attachments-note">
-                        <p>📎 The candidate's resume and job description are attached for your review.</p>
-                    </div>
-                    <p style="margin-top: 32px; padding-top: 24px; border-top: 2px solid #e5e7eb;">
-                        <strong>Best regards,</strong><br>
-                        <strong style="color: #667eea; font-size: 16px;">{org_name} Team</strong>
-                    </p>
-                </div>
-                <div class="footer">
-                    <p><strong>© 2024 PRISM</strong> - APEXNEURAL</p>
-                    <p>This is an automated message. Please do not reply to this email.</p>
-                </div>
-            </div>
-        </body>
-        </html>
-        """
+        interviewer_body = (
+            paragraph("Hello,")
+            + paragraph("An interview has been scheduled and assigned to you. Please find the details below.")
+            + info_table([
+                ("Candidate", safe_name),
+                ("Round", safe_round),
+                ("Date", esc(interview_date)),
+                ("Time", esc(interview_time)),
+            ] + interviewer_location_rows)
+            + previous_rounds_block
+            + feedback_form_section
+            + callout("The candidate's resume and job description are attached for your review.", tone="neutral")
+            + signature(f"{safe_org} Team")
+        )
+        interviewer_html = render_email(
+            title="You've been assigned an interview",
+            eyebrow="Interview scheduled",
+            body_html=interviewer_body,
+            preheader=f"{applicant_name} - {round_name} on {interview_date}, {interview_time}.",
+            footer_note=f"You received this because you were added as an interviewer for {org_name} on PRISM.",
+        )
         
         # Send to each interviewer
         attachments = []
@@ -1333,174 +666,35 @@ async def send_no_slots_notification_email(
             print(f"❌ Email credentials not found")
             return False
         
-        html_body = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <style>
-                body {{ 
-                    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif;
-                    line-height: 1.6; 
-                    color: #111827;
-                    background: linear-gradient(135deg, #dc2626 0%, #ef4444 100%);
-                    margin: 0;
-                    padding: 40px 20px;
-                }}
-                .container {{ 
-                    max-width: 640px; 
-                    margin: 0 auto; 
-                    background: #ffffff;
-                    border-radius: 20px;
-                    overflow: hidden;
-                    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-                }}
-                .header {{ 
-                    background: linear-gradient(135deg, #dc2626 0%, #ef4444 100%);
-                    color: white; 
-                    padding: 40px 32px; 
-                    text-align: center;
-                }}
-                .header-icon {{
-                    width: 80px;
-                    height: 80px;
-                    background: rgba(255, 255, 255, 0.2);
-                    border-radius: 20px;
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    margin: 0 auto 20px;
-                    font-size: 42px;
-                    backdrop-filter: blur(10px);
-                }}
-                .header h2 {{
-                    margin: 0;
-                    font-size: 28px;
-                    font-weight: 800;
-                    letter-spacing: -0.5px;
-                }}
-                .content {{ 
-                    background: #ffffff; 
-                    padding: 36px 32px;
-                }}
-                .content p {{
-                    margin: 0 0 16px 0;
-                    font-size: 15px;
-                    line-height: 1.7;
-                    color: #4b5563;
-                }}
-                .content p.greeting {{
-                    font-size: 16px;
-                    font-weight: 600;
-                    color: #111827;
-                    margin-bottom: 20px;
-                }}
-                .alert-box {{ 
-                    background: linear-gradient(to right, #fee2e2, #fecaca);
-                    border-left: 4px solid #dc2626; 
-                    padding: 20px 24px; 
-                    margin: 24px 0;
-                    border-radius: 12px;
-                    box-shadow: 0 4px 12px rgba(220, 38, 38, 0.1);
-                }}
-                .alert-box p {{
-                    margin: 8px 0;
-                    color: #991b1b;
-                    font-size: 15px;
-                }}
-                .alert-box strong {{
-                    font-weight: 700;
-                    color: #7f1d1d;
-                }}
-                .recommendations {{
-                    background: linear-gradient(to bottom right, #f0f7ff, #e0f2fe);
-                    padding: 24px;
-                    border-radius: 16px;
-                    margin: 24px 0;
-                    border: 2px solid #3b82f6;
-                }}
-                .recommendations h3 {{
-                    margin: 0 0 16px 0;
-                    font-size: 18px;
-                    font-weight: 700;
-                    color: #1e40af;
-                }}
-                .recommendations ul {{
-                    margin: 0;
-                    padding-left: 24px;
-                    color: #1e40af;
-                }}
-                .recommendations li {{
-                    margin: 10px 0;
-                    font-size: 14px;
-                    line-height: 1.6;
-                    font-weight: 500;
-                }}
-                .info-note {{
-                    background: linear-gradient(to right, #fef3c7, #fde68a);
-                    border-left: 4px solid #f59e0b;
-                    padding: 16px 20px;
-                    border-radius: 12px;
-                    margin: 24px 0;
-                }}
-                .info-note p {{
-                    margin: 0;
-                    color: #92400e;
-                    font-weight: 600;
-                    font-size: 13px;
-                }}
-                .footer {{
-                    background: linear-gradient(to bottom, #f9fafb, #f3f4f6);
-                    padding: 24px 32px;
-                    text-align: center;
-                    border-top: 2px solid #e5e7eb;
-                }}
-                .footer p {{
-                    margin: 6px 0;
-                    color: #6b7280;
-                    font-size: 13px;
-                }}
-            </style>
-        </head>
-        <body>
-            <div class="container">
-                <div class="header">
-                    <div class="header-icon">⚠️</div>
-                    <h2>No Interview Slots Available</h2>
-                    <p style="margin: 8px 0 0 0; opacity: 0.95; font-size: 15px;">All team members are currently busy</p>
-                </div>
-                <div class="content">
-                    <p class="greeting">Dear {org_name} Team,</p>
-                    <div class="alert-box">
-                        <p><strong>🚫 Alert:</strong> All team members in <strong>{team_name}</strong> are currently busy for the next 5 working days.</p>
-                        <p><strong>Status:</strong> No interview slots are available for scheduling at this time.</p>
-                    </div>
-                    <div class="recommendations">
-                        <h3>💡 Recommended Actions:</h3>
-                        <ul>
-                            <li><strong>Add more team members</strong> to {team_name} to increase availability</li>
-                            <li><strong>Wait and retry</strong> scheduling after some time when slots open up</li>
-                            <li><strong>Manual coordination</strong> with applicants for alternative arrangements</li>
-                        </ul>
-                    </div>
-                    <div class="info-note">
-                        <p>ℹ️ This is an automated notification sent when the system detects no available interview slots.</p>
-                    </div>
-                    <p style="margin-top: 32px; padding-top: 24px; border-top: 2px solid #e5e7eb;">
-                        <strong>Best regards,</strong><br>
-                        <strong style="color: #667eea; font-size: 16px;">PRISM System</strong>
-                    </p>
-                </div>
-                <div class="footer">
-                    <p><strong>© 2024 PRISM</strong> - APEXNEURAL</p>
-                    <p>This is an automated message. Please do not reply to this email.</p>
-                </div>
-            </div>
-        </body>
-        </html>
-        """
-        
+        safe_team = esc(team_name)
+        body = (
+            paragraph(f"Dear {esc(org_name)} Team,")
+            + callout(
+                f"All team members in <strong>{safe_team}</strong> are currently busy for the next 5 working days. "
+                "No interview slots are available for scheduling at this time.",
+                tone="warning",
+                title="No slots available",
+            )
+            + section_heading("Recommended actions")
+            + bullet_list([
+                f"<strong>Add more team members</strong> to {safe_team} to increase availability",
+                "<strong>Wait and retry</strong> scheduling after some time when slots open up",
+                "<strong>Manual coordination</strong> with applicants for alternative arrangements",
+            ])
+            + paragraph(
+                "This is an automated notification sent when the system detects no available interview slots.",
+                muted=True, size=13,
+            )
+            + signature("PRISM System")
+        )
+        html_body = render_email(
+            title="No interview slots available",
+            eyebrow="Scheduling alert",
+            body_html=body,
+            preheader=f"All members of {team_name} are busy for the next 5 working days.",
+            footer_note=f"You received this because you manage interview scheduling for {org_name} on PRISM.",
+        )
+
         plain_text = f"""
 No Interview Slots Available
 
@@ -1519,8 +713,8 @@ This notification is sent automatically when the system detects no available slo
 Best regards,
 PRISM System
 """
-        
-        subject = f"⚠️ No Interview Slots Available - {team_name}"
+
+        subject = f"No Interview Slots Available - {team_name}"
         
         return send_mail(
             to_emails=org_email,
@@ -1564,183 +758,30 @@ async def send_interview_form_email(
             print(f"❌ Email credentials not found")
             return False
         
-        html_body = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <style>
-                body {{ 
-                    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif;
-                    line-height: 1.6; 
-                    color: #111827;
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    margin: 0;
-                    padding: 40px 20px;
-                }}
-                .container {{ 
-                    max-width: 640px; 
-                    margin: 0 auto; 
-                    background: #ffffff;
-                    border-radius: 20px;
-                    overflow: hidden;
-                    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-                }}
-                .header {{ 
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white; 
-                    padding: 40px 32px; 
-                    text-align: center;
-                }}
-                .header-icon {{
-                    width: 80px;
-                    height: 80px;
-                    background: rgba(255, 255, 255, 0.2);
-                    border-radius: 20px;
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    margin: 0 auto 20px;
-                    font-size: 42px;
-                    backdrop-filter: blur(10px);
-                }}
-                .header h2 {{
-                    margin: 0;
-                    font-size: 28px;
-                    font-weight: 800;
-                    letter-spacing: -0.5px;
-                }}
-                .content {{ 
-                    background: #ffffff; 
-                    padding: 40px 36px;
-                }}
-                .content p {{
-                    margin: 0 0 18px 0;
-                    font-size: 15px;
-                    line-height: 1.7;
-                    color: #4b5563;
-                }}
-                .content p.greeting {{
-                    font-size: 16px;
-                    font-weight: 600;
-                    color: #111827;
-                    margin-bottom: 20px;
-                }}
-                .congrats-box {{
-                    background: linear-gradient(to right, #d1fae5, #a7f3d0);
-                    border-left: 4px solid #10b981;
-                    padding: 20px 24px;
-                    border-radius: 12px;
-                    margin: 24px 0;
-                    box-shadow: 0 4px 12px rgba(16, 185, 129, 0.1);
-                }}
-                .congrats-box p {{
-                    margin: 0;
-                    color: #065f46;
-                    font-size: 16px;
-                    font-weight: 600;
-                }}
-                .button {{ 
-                    display: inline-block; 
-                    padding: 18px 40px; 
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white; 
-                    text-decoration: none; 
-                    border-radius: 14px; 
-                    margin: 24px 0;
-                    font-weight: 700;
-                    font-size: 16px;
-                    box-shadow: 0 8px 24px rgba(102, 126, 234, 0.4);
-                    transition: all 0.3s;
-                    text-align: center;
-                    letter-spacing: 0.3px;
-                }}
-                .button:hover {{
-                    transform: translateY(-2px);
-                    box-shadow: 0 10px 28px rgba(102, 126, 234, 0.5);
-                }}
-                .link-box {{
-                    background: #f9fafb;
-                    border: 2px dashed #cbd5e1;
-                    padding: 16px 20px;
-                    border-radius: 12px;
-                    margin: 20px 0;
-                    word-break: break-all;
-                }}
-                .link-box p {{
-                    margin: 0;
-                    color: #667eea;
-                    font-size: 13px;
-                    font-weight: 600;
-                    text-align: center;
-                }}
-                .info-note {{
-                    background: linear-gradient(to right, #dbeafe, #e0e7ff);
-                    border-left: 4px solid #3b82f6;
-                    padding: 16px 20px;
-                    border-radius: 12px;
-                    margin: 24px 0;
-                }}
-                .info-note p {{
-                    margin: 0;
-                    color: #1e40af;
-                    font-weight: 500;
-                    font-size: 14px;
-                }}
-                .footer {{ 
-                    text-align: center; 
-                    margin-top: 24px;
-                    background: linear-gradient(to bottom, #f9fafb, #f3f4f6);
-                    padding: 24px 32px;
-                    border-top: 2px solid #e5e7eb;
-                }}
-                .footer p {{
-                    margin: 6px 0;
-                    color: #6b7280;
-                    font-size: 13px;
-                }}
-            </style>
-        </head>
-        <body>
-            <div class="container">
-                <div class="header">
-                    <div class="header-icon">📅</div>
-                    <h2>Interview Scheduling</h2>
-                    <p style="margin: 8px 0 0 0; opacity: 0.95; font-size: 15px;">Select your preferred time slot</p>
-                </div>
-                <div class="content">
-                    <p class="greeting">👋 Dear {applicant_name},</p>
-                    <div class="congrats-box">
-                        <p>🎉 Congratulations! You have been selected for the <strong>{round_name}</strong> at <strong>{org_name}</strong>!</p>
-                    </div>
-                    <p>We're excited to move forward with your application. Please schedule your interview at your earliest convenience.</p>
-                    <div class="info-note">
-                        <p>📌 Click the button below to view available time slots and select a date and time that works best for you.</p>
-                    </div>
-                    <div style="text-align: center; margin: 32px 0;">
-                        <a href="{form_link}" class="button">📅 Schedule Your Interview</a>
-                    </div>
-                    <p style="text-align: center; color: #6b7280; font-size: 14px; margin: 20px 0;">If the button doesn't work, copy and paste this link into your browser:</p>
-                    <div class="link-box">
-                        <p>{form_link}</p>
-                    </div>
-                    <p style="margin-top: 32px; padding-top: 24px; border-top: 2px solid #e5e7eb;">
-                        <strong>Best regards,</strong><br>
-                        <strong style="color: #667eea; font-size: 16px;">{org_name} Team</strong>
-                    </p>
-                </div>
-                <div class="footer">
-                    <p><strong>© 2024 PRISM</strong> - APEXNEURAL</p>
-                    <p>This is an automated message. Please do not reply to this email.</p>
-                </div>
-            </div>
-        </body>
-        </html>
-        """
-        
-        plain_text = f"""
-Interview Scheduling
+        safe_org = esc(org_name)
+        body = (
+            paragraph(f"Dear {esc(applicant_name)},")
+            + paragraph(
+                f"Congratulations! You have been selected for the <strong>{esc(round_name)}</strong> "
+                f"at <strong>{safe_org}</strong>."
+            )
+            + paragraph(
+                "We're excited to move forward with your application. Please choose a date and time "
+                "that works best for you from the available slots."
+            )
+            + button_row([("Schedule your interview", form_link, "primary")])
+            + link_fallback(form_link)
+            + signature(f"{safe_org} Team")
+        )
+        html_body = render_email(
+            title="Schedule your interview",
+            eyebrow="Next step",
+            body_html=body,
+            preheader=f"Pick a time for your {round_name} with {org_name}.",
+            footer_note=f"You received this because you applied for a role at {org_name} through PRISM.",
+        )
+
+        plain_text = f"""Interview Scheduling
 
 Dear {applicant_name},
 
@@ -1753,7 +794,7 @@ Please click the link below to schedule your interview by selecting a convenient
 Best regards,
 {org_name} Team
 """
-        
+
         subject = f"Schedule Your {round_name} Interview - {org_name}"
         
         return send_mail(
@@ -1790,204 +831,45 @@ async def send_interview_feedback_form_email(
     Send interview feedback form link to interviewer with resume and JD
     """
     try:
-        # Build conditional HTML parts for feedback email
-        feedback_meeting_link_html = ""
-        feedback_location_html = ""
-        
+        safe_round = esc(round_name)
+        rows = [
+            ("Date", esc(interview_date)),
+            ("Time", esc(interview_time)),
+            ("Round", safe_round),
+            ("Location type", esc((location_type or "").capitalize())),
+        ]
         if location_type == "online" and meeting_link:
-            feedback_meeting_link_html = f'<p style="margin: 5px 0;">Meeting Link: <a href="{meeting_link}">{meeting_link}</a></p>'
+            rows.append(("Meeting link", link(meeting_link)))
         elif location_type == "offline" and location:
-            feedback_location_html = f'<p style="margin: 5px 0;">Interview Location: {location}</p>'
-        
-        html_body = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <style>
-                body {{ 
-                    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif;
-                    line-height: 1.6; 
-                    color: #111827;
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    margin: 0;
-                    padding: 40px 20px;
-                }}
-                .container {{ 
-                    max-width: 640px; 
-                    margin: 0 auto; 
-                    background: #ffffff;
-                    border-radius: 20px;
-                    overflow: hidden;
-                    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-                }}
-                .header {{ 
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white; 
-                    padding: 40px 32px; 
-                    text-align: center;
-                }}
-                .header-icon {{
-                    width: 80px;
-                    height: 80px;
-                    background: rgba(255, 255, 255, 0.2);
-                    border-radius: 20px;
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    margin: 0 auto 20px;
-                    font-size: 42px;
-                    backdrop-filter: blur(10px);
-                }}
-                .header h2 {{
-                    margin: 0;
-                    font-size: 28px;
-                    font-weight: 800;
-                    letter-spacing: -0.5px;
-                }}
-                .content {{ 
-                    background: #ffffff; 
-                    padding: 36px 32px;
-                }}
-                .content p {{
-                    margin: 0 0 16px 0;
-                    font-size: 15px;
-                    line-height: 1.7;
-                    color: #4b5563;
-                }}
-                .content p.greeting {{
-                    font-size: 16px;
-                    font-weight: 600;
-                    color: #111827;
-                    margin-bottom: 20px;
-                }}
-                .button {{ 
-                    display: inline-block; 
-                    padding: 16px 36px; 
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white; 
-                    text-decoration: none; 
-                    border-radius: 12px; 
-                    margin: 24px 0;
-                    font-weight: 700;
-                    font-size: 16px;
-                    box-shadow: 0 6px 20px rgba(102, 126, 234, 0.4);
-                    transition: all 0.3s;
-                }}
-                .button:hover {{
-                    transform: translateY(-2px);
-                    box-shadow: 0 8px 25px rgba(102, 126, 234, 0.5);
-                }}
-                .details-box {{ 
-                    background: linear-gradient(to bottom right, #f0f7ff, #e0f2fe);
-                    padding: 24px;
-                    border-radius: 16px;
-                    margin: 24px 0;
-                    border: 2px solid #667eea;
-                    box-shadow: 0 4px 12px rgba(102, 126, 234, 0.1);
-                }}
-                .details-box h3 {{
-                    margin: 0 0 16px 0;
-                    font-size: 16px;
-                    font-weight: 700;
-                    color: #1e40af;
-                }}
-                .details-box p {{
-                    margin: 10px 0;
-                    font-size: 14px;
-                    color: #1f2937;
-                }}
-                .details-box strong {{
-                    font-weight: 700;
-                    color: #111827;
-                    min-width: 120px;
-                    display: inline-block;
-                }}
-                .warning-note {{
-                    background: linear-gradient(to right, #fef3c7, #fde68a);
-                    border-left: 4px solid #f59e0b;
-                    padding: 16px 20px;
-                    border-radius: 12px;
-                    margin: 24px 0;
-                }}
-                .warning-note p {{
-                    margin: 0;
-                    color: #92400e;
-                    font-weight: 600;
-                    font-size: 14px;
-                }}
-                .attachments-note {{
-                    background: linear-gradient(to right, #d1fae5, #a7f3d0);
-                    border-left: 4px solid #10b981;
-                    padding: 16px 20px;
-                    border-radius: 12px;
-                    margin: 24px 0;
-                }}
-                .attachments-note p {{
-                    margin: 0;
-                    color: #065f46;
-                    font-weight: 600;
-                    font-size: 14px;
-                }}
-                .footer {{
-                    background: linear-gradient(to bottom, #f9fafb, #f3f4f6);
-                    padding: 24px 32px;
-                    text-align: center;
-                    border-top: 2px solid #e5e7eb;
-                }}
-                .footer p {{
-                    margin: 6px 0;
-                    color: #6b7280;
-                    font-size: 13px;
-                }}
-            </style>
-        </head>
-        <body>
-            <div class="container">
-                <div class="header">
-                    <div class="header-icon">📝</div>
-                    <h2>Interview Feedback Required</h2>
-                    <p style="margin: 8px 0 0 0; opacity: 0.95; font-size: 15px;">Please submit your evaluation</p>
-                </div>
-                <div class="content">
-                    <p class="greeting">👋 Dear {interviewer_name},</p>
-                    <p>You recently conducted an interview with <strong>{applicant_name}</strong> (<a href="mailto:{applicant_email}" style="color: #667eea; text-decoration: none;">{applicant_email}</a>) for the <strong>{round_name}</strong>.</p>
-                    <div class="details-box">
-                        <h3>📋 Interview Details</h3>
-                        <p><strong>📅 Date:</strong> {interview_date}</p>
-                        <p><strong>⏰ Time:</strong> {interview_time}</p>
-                        <p><strong>🎯 Round:</strong> {round_name}</p>
-                        <p><strong>📍 Location Type:</strong> {location_type.capitalize()}</p>
-                        {feedback_meeting_link_html}
-                        {feedback_location_html}
-                    </div>
-                    <p style="text-align: center; font-size: 16px; color: #1f2937; font-weight: 600; margin: 24px 0;">Please fill out the feedback form to complete the interview evaluation:</p>
-                    <div style="text-align: center;">
-                        <a href="{feedback_form_link}" class="button">📋 Fill Feedback Form</a>
-                    </div>
-                    <div class="warning-note">
-                        <p>⚠️ <strong>Important:</strong> This form can only be submitted once. Please ensure all information is accurate before submitting.</p>
-                    </div>
-                    <div class="attachments-note">
-                        <p>📎 The candidate's resume and job description are attached for your reference.</p>
-                    </div>
-                    <p style="margin-top: 32px; padding-top: 24px; border-top: 2px solid #e5e7eb;">
-                        <strong>Best regards,</strong><br>
-                        <strong style="color: #667eea; font-size: 16px;">PRISM System</strong>
-                    </p>
-                </div>
-                <div class="footer">
-                    <p><strong>© 2024 PRISM</strong> - APEXNEURAL</p>
-                    <p>This is an automated message. Please do not reply to this email.</p>
-                </div>
-            </div>
-        </body>
-        </html>
-        """
-        
-        plain_text = f"""
-Interview Feedback Required
+            rows.append(("Interview location", esc(location)))
+
+        body = (
+            paragraph(f"Dear {esc(interviewer_name)},")
+            + paragraph(
+                f"You recently conducted an interview with <strong>{esc(applicant_name)}</strong> "
+                f"({link('mailto:' + (applicant_email or ''), applicant_email or '')}) for the <strong>{safe_round}</strong>."
+            )
+            + info_table(rows)
+            + paragraph("Please fill out the feedback form to complete the interview evaluation.")
+            + button_row([("Fill feedback form", feedback_form_link, "primary")])
+            + link_fallback(feedback_form_link)
+            + callout(
+                "This form can only be submitted once. Please ensure all information is accurate before submitting.",
+                tone="warning",
+                title="Important",
+            )
+            + callout("The candidate's resume and job description are attached for your reference.", tone="neutral")
+            + signature("PRISM System")
+        )
+        html_body = render_email(
+            title="Interview feedback required",
+            eyebrow="Action needed",
+            body_html=body,
+            preheader=f"Please submit your feedback for {applicant_name} ({round_name}).",
+            footer_note="You received this because you were the interviewer for this round on PRISM.",
+        )
+
+        plain_text = f"""Interview Feedback Required
 
 Dear {interviewer_name},
 
@@ -2008,7 +890,7 @@ The candidate's resume and job description are attached for your reference.
 Best regards,
 PRISM System
 """
-        
+
         subject = f"Interview Feedback Form - {round_name} - {applicant_name}"
         
         # Prepare attachments
@@ -2068,212 +950,38 @@ async def send_offer_letter_email(
             offer_letter_data = f.read()
             offer_letter_name = os.path.basename(offer_letter_path)
         
-        html_body = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <style>
-                body {{ 
-                    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif;
-                    line-height: 1.6; 
-                    color: #111827;
-                    background: linear-gradient(135deg, #10b981 0%, #34d399 100%);
-                    margin: 0;
-                    padding: 40px 20px;
-                }}
-                .container {{ 
-                    max-width: 640px; 
-                    margin: 0 auto; 
-                    background: #ffffff;
-                    border-radius: 20px;
-                    overflow: hidden;
-                    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-                }}
-                .header {{ 
-                    background: linear-gradient(135deg, #10b981 0%, #34d399 100%);
-                    color: white; 
-                    padding: 50px 32px; 
-                    text-align: center;
-                    position: relative;
-                }}
-                .header-icon {{
-                    width: 100px;
-                    height: 100px;
-                    background: rgba(255, 255, 255, 0.2);
-                    border-radius: 25px;
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    margin: 0 auto 24px;
-                    font-size: 56px;
-                    backdrop-filter: blur(10px);
-                    animation: celebrate 0.5s ease-in-out;
-                }}
-                @keyframes celebrate {{
-                    0%, 100% {{ transform: scale(1) rotate(0deg); }}
-                    25% {{ transform: scale(1.1) rotate(-5deg); }}
-                    75% {{ transform: scale(1.1) rotate(5deg); }}
-                }}
-                .header h2 {{
-                    margin: 0 0 12px 0;
-                    font-size: 36px;
-                    font-weight: 800;
-                    letter-spacing: -1px;
-                }}
-                .header p {{
-                    margin: 0;
-                    font-size: 16px;
-                    opacity: 0.95;
-                    font-weight: 500;
-                }}
-                .content {{ 
-                    background: #ffffff; 
-                    padding: 40px 36px;
-                }}
-                .content p {{
-                    margin: 0 0 18px 0;
-                    font-size: 15px;
-                    line-height: 1.7;
-                    color: #4b5563;
-                }}
-                .content p.greeting {{
-                    font-size: 17px;
-                    font-weight: 600;
-                    color: #111827;
-                    margin-bottom: 24px;
-                }}
-                .success-box {{
-                    background: linear-gradient(to right, #d1fae5, #a7f3d0);
-                    border: 2px solid #10b981;
-                    padding: 24px;
-                    border-radius: 16px;
-                    margin: 28px 0;
-                    box-shadow: 0 4px 12px rgba(16, 185, 129, 0.15);
-                    text-align: center;
-                }}
-                .success-box p {{
-                    margin: 0;
-                    color: #065f46;
-                    font-size: 17px;
-                    font-weight: 700;
-                    line-height: 1.6;
-                }}
-                .button-group {{
-                    text-align: center;
-                    margin: 36px 0;
-                    display: block;
-                }}
-                .button {{ 
-                    display: block; 
-                    width: 100%;
-                    max-width: 300px;
-                    margin: 0 auto 16px auto;
-                    padding: 18px 40px; 
-                    background: linear-gradient(135deg, #10b981 0%, #059669 100%);
-                    color: white; 
-                    text-decoration: none; 
-                    border-radius: 14px; 
-                    font-weight: 700;
-                    font-size: 16px;
-                    box-shadow: 0 8px 24px rgba(16, 185, 129, 0.4);
-                    transition: all 0.3s;
-                    letter-spacing: 0.3px;
-                    text-align: center;
-                }}
-                .button:hover {{
-                    transform: translateY(-2px);
-                    box-shadow: 0 10px 28px rgba(16, 185, 129, 0.5);
-                }}
-                .button-reject {{ 
-                    background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%);
-                    box-shadow: 0 8px 24px rgba(239, 68, 68, 0.4);
-                    margin-bottom: 0;
-                }}
-                .button-reject:hover {{
-                    box-shadow: 0 10px 28px rgba(239, 68, 68, 0.5);
-                }}
-                .attachment-note {{
-                    background: linear-gradient(to right, #fef3c7, #fde68a);
-                    border-left: 4px solid #f59e0b;
-                    padding: 18px 20px;
-                    border-radius: 12px;
-                    margin: 24px 0;
-                }}
-                .attachment-note p {{
-                    margin: 0;
-                    color: #92400e;
-                    font-weight: 600;
-                    font-size: 14px;
-                }}
-                .link-box {{
-                    background: #f9fafb;
-                    border: 2px dashed #cbd5e1;
-                    padding: 16px 20px;
-                    border-radius: 12px;
-                    margin: 20px 0;
-                    word-break: break-all;
-                }}
-                .link-box p {{
-                    margin: 0;
-                    color: #10b981;
-                    font-size: 13px;
-                    font-weight: 600;
-                    text-align: center;
-                }}
-                .footer {{ 
-                    text-align: center;
-                    background: linear-gradient(to bottom, #f9fafb, #f3f4f6);
-                    padding: 28px 32px;
-                    border-top: 2px solid #e5e7eb;
-                }}
-                .footer p {{
-                    margin: 6px 0;
-                    color: #6b7280;
-                    font-size: 13px;
-                }}
-            </style>
-        </head>
-        <body>
-            <div class="container">
-                <div class="header">
-                    <div class="header-icon">🎉</div>
-                    <h2>Congratulations!</h2>
-                    <p>You've been selected for the position</p>
-                </div>
-                <div class="content">
-                    <p class="greeting">👋 Dear {applicant_name},</p>
-                    <div class="success-box">
-                        <p>✨ We are thrilled to inform you that you have been <strong>selected for the role of {job_role}</strong> at <strong>{org_name}</strong>! ✨</p>
-                    </div>
-                    <p style="text-align: center; font-size: 16px; color: #1f2937;">This is an exciting milestone in your career journey, and we're delighted to have you join our team!</p>
-                    <div class="attachment-note">
-                        <p>📎 <strong>Your offer letter is attached</strong> to this email with all the details about your role, compensation, and benefits.</p>
-                    </div>
-                    <p style="text-align: center; font-size: 16px; color: #1f2937; font-weight: 600; margin: 28px 0 20px 0;">Please review the offer and let us know your decision:</p>
-                    <div class="button-group">
-                        <a href="{form_link}&response=accept" class="button">✅ Accept Offer</a>
-                        <a href="{form_link}&response=reject" class="button button-reject">❌ Reject Offer</a>
-                    </div>
-                    <p style="text-align: center; color: #6b7280; font-size: 14px; margin: 24px 0 16px 0;">If the buttons don't work, copy and paste this link into your browser:</p>
-                    <div class="link-box">
-                        <p>{form_link}</p>
-                    </div>
-                    <p style="margin-top: 36px; padding-top: 28px; border-top: 2px solid #e5e7eb; text-align: center;">
-                        <strong style="display: block; margin-bottom: 8px;">We're excited to welcome you aboard!</strong>
-                        <strong style="color: #10b981; font-size: 18px; display: block; margin-top: 12px;">{org_name} Team</strong>
-                    </p>
-                </div>
-                <div class="footer">
-                    <p><strong>© 2024 PRISM</strong> - APEXNEURAL</p>
-                    <p style="margin-top: 12px;">This is an automated message. Please do not reply to this email.</p>
-                </div>
-            </div>
-        </body>
-        </html>
-        """
-        
+        safe_name = esc(applicant_name)
+        safe_org = esc(org_name)
+        safe_role = esc(job_role)
+        body = (
+            paragraph(f"Dear {safe_name},")
+            + paragraph(
+                f"We are thrilled to inform you that you have been <strong>selected for the role of {safe_role}</strong> "
+                f"at <strong>{safe_org}</strong>."
+            )
+            + paragraph("This is an exciting milestone in your career journey, and we're delighted to have you join our team.")
+            + callout(
+                "Your offer letter is attached to this email with all the details about your role, compensation, and benefits.",
+                tone="success",
+                title="Offer letter attached",
+            )
+            + paragraph("Please review the offer and let us know your decision:", margin="8px 0 12px")
+            + button_row([
+                ("Accept offer", f"{form_link}&response=accept", "primary"),
+                ("Reject offer", f"{form_link}&response=reject", "secondary"),
+            ])
+            + link_fallback(form_link, "If the buttons don't work, copy and paste this link into your browser:")
+            + paragraph("We're excited to welcome you aboard!", margin="24px 0 0")
+            + signature(f"{safe_org} Team")
+        )
+        html_body = render_email(
+            title="Congratulations! You've received an offer",
+            eyebrow="Offer letter",
+            body_html=body,
+            preheader=f"Your offer letter for {job_role} at {org_name} is attached.",
+            footer_note=f"You received this because you applied for {job_role} at {org_name} through PRISM.",
+        )
+
         # Create a concise plain text version (for email clients that don't support HTML)
         plain_text = f"""Congratulations!
 
@@ -2292,11 +1000,11 @@ Best regards,
 {org_name} Team
 
 ---
-© 2024 PRISM - APEXNEURAL
+Sent by PRISM - ApexNeural
 This is an automated message. Please do not reply to this email.
 """
-        
-        subject = f"🎉 Offer Letter - {org_name}"
+
+        subject = f"Offer Letter - {org_name}"
         
         # Create email with multipart/alternative for proper email client handling
         msg = MIMEMultipart('mixed')
@@ -2318,7 +1026,7 @@ This is an automated message. Please do not reply to this email.
         encoders.encode_base64(attachment)
         attachment.add_header(
             'Content-Disposition',
-            f'attachment; filename= {offer_letter_name}'
+            f'attachment; filename="{offer_letter_name}"'
         )
         msg.attach(attachment)
         
@@ -2365,7 +1073,7 @@ async def send_generic_email(to_email: str, subject: str, body: str) -> bool:
             message=body,
             password=password,
             from_email=from_email,
-            html_content=None
+            html_content=render_email(title=subject, body_html=text_to_html(body)),
         )
     except Exception as e:
         print(f"❌ Error sending generic email: {e}")
@@ -2385,91 +1093,37 @@ async def send_member_invitation_email(member_email: str, member_name: str, org_
     
     subject = f"You've been invited to join {org_name} on PRISM"
     
-    html_content = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <meta charset="UTF-8">
-        <style>
-            body {{
-                font-family: Arial, sans-serif;
-                line-height: 1.6;
-                color: #333;
-            }}
-            .container {{
-                max-width: 600px;
-                margin: 0 auto;
-                padding: 20px;
-                background: #f9f9f9;
-            }}
-            .header {{
-                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                color: white;
-                padding: 30px;
-                text-align: center;
-                border-radius: 10px 10px 0 0;
-            }}
-            .content {{
-                background: white;
-                padding: 30px;
-                border-radius: 0 0 10px 10px;
-            }}
-            .button {{
-                display: inline-block;
-                padding: 12px 30px;
-                background: #667eea;
-                color: white;
-                text-decoration: none;
-                border-radius: 5px;
-                margin: 20px 0;
-            }}
-            .footer {{
-                text-align: center;
-                margin-top: 20px;
-                color: #666;
-                font-size: 12px;
-            }}
-        </style>
-    </head>
-    <body>
-        <div class="container">
-            <div class="header">
-                <h1>Organization Invitation</h1>
-            </div>
-            <div class="content">
-                <p>Hello {member_name},</p>
-                <p>You have been invited to join <strong>{org_name}</strong> as a team member on PRISM.</p>
-                <p>As a team member, you will be able to:</p>
-                <ul>
-                    <li>Post and manage your own job postings</li>
-                    <li>Manage applicants for your jobs</li>
-                    <li>Create and manage interview teams</li>
-                    <li>View organization analytics</li>
-                </ul>
-                <p>Click the button below to accept or reject this invitation:</p>
-                <div style="text-align: center;">
-                    <a href="{invite_link}" class="button">Respond to Invitation</a>
-                </div>
-                <p style="margin-top: 20px; font-size: 12px; color: #666;">
-                    If the button doesn't work, copy and paste this link into your browser:<br>
-                    {invite_link}
-                </p>
-            </div>
-            <div class="footer">
-                <p>This invitation was sent by {org_name}</p>
-            </div>
-        </div>
-    </body>
-    </html>
-    """
-    
-    message = f"""
-    Hello {member_name},
-    
-    You have been invited to join {org_name} as a team member on PRISM.
-    
-    Click this link to respond: {invite_link}
-    """
+    safe_org = esc(org_name)
+    body = (
+        paragraph(f"Hello {esc(member_name)},")
+        + paragraph(f"You have been invited to join <strong>{safe_org}</strong> as a team member on PRISM.")
+        + paragraph("As a team member, you will be able to:", margin="0 0 8px")
+        + bullet_list([
+            "Post and manage your own job postings",
+            "Manage applicants for your jobs",
+            "Create and manage interview teams",
+            "View organization analytics",
+        ])
+        + paragraph("Use the button below to accept or reject this invitation.")
+        + button_row([("Respond to invitation", invite_link, "primary")])
+        + link_fallback(invite_link)
+    )
+    html_content = render_email(
+        title=f"Join {org_name} on PRISM",
+        eyebrow="Team invitation",
+        body_html=body,
+        preheader=f"{org_name} has invited you to join their hiring team on PRISM.",
+        footer_note=f"This invitation was sent by {org_name}. If you weren't expecting it, you can ignore this email.",
+    )
+
+    message = f"""Hello {member_name},
+
+You have been invited to join {org_name} as a team member on PRISM.
+
+Click this link to respond: {invite_link}
+
+Sent by PRISM - ApexNeural
+"""
     
     return send_mail(
         to_emails=member_email,
@@ -2488,7 +1142,8 @@ async def send_ai_interview_invitation_email(
     round_name: str,
     org_name: str,
     job_id: str,
-    jd_file_path: str = None
+    jd_file_path: str = None,
+    duration_minutes: int = None,
 ) -> bool:
     """
     Send AI interview invitation email to applicant.
@@ -2506,254 +1161,78 @@ async def send_ai_interview_invitation_email(
         subject = f"AI Interview Invitation - {round_name} at {org_name}"
         
         # HTML email content with modern styling
-        html_content = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <style>
-                body {{ 
-                    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif;
-                    line-height: 1.6; 
-                    color: #111827;
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    margin: 0;
-                    padding: 40px 20px;
-                }}
-                .container {{ 
-                    max-width: 640px; 
-                    margin: 0 auto; 
-                    background: #ffffff;
-                    border-radius: 20px;
-                    overflow: hidden;
-                    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-                }}
-                .header {{ 
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white; 
-                    padding: 40px 32px; 
-                    text-align: center;
-                }}
-                .header-icon {{
-                    width: 70px;
-                    height: 70px;
-                    background: rgba(255, 255, 255, 0.2);
-                    border-radius: 18px;
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    margin: 0 auto 20px;
-                    font-size: 36px;
-                    backdrop-filter: blur(10px);
-                }}
-                .header h2 {{
-                    margin: 0;
-                    font-size: 28px;
-                    font-weight: 800;
-                    letter-spacing: -0.5px;
-                }}
-                .content {{ 
-                    background: #ffffff; 
-                    padding: 36px 32px;
-                }}
-                .content p {{
-                    margin: 0 0 16px 0;
-                    font-size: 15px;
-                    line-height: 1.7;
-                    color: #4b5563;
-                }}
-                .content p.greeting {{
-                    font-size: 16px;
-                    font-weight: 600;
-                    color: #111827;
-                    margin-bottom: 20px;
-                }}
-                .ai-badge {{
-                    display: inline-block;
-                    background: linear-gradient(135deg, #10b981 0%, #059669 100%);
-                    color: white;
-                    padding: 8px 16px;
-                    border-radius: 20px;
-                    font-size: 13px;
-                    font-weight: 700;
-                    margin: 16px 0;
-                    letter-spacing: 0.5px;
-                }}
-                .details-box {{
-                    background: linear-gradient(to bottom right, #f0f7ff, #e0f2fe);
-                    padding: 24px;
-                    border-radius: 16px;
-                    margin: 28px 0;
-                    border: 2px solid #667eea;
-                    box-shadow: 0 4px 12px rgba(102, 126, 234, 0.1);
-                }}
-                .details-box p {{
-                    margin: 12px 0;
-                    font-size: 15px;
-                    color: #1f2937;
-                }}
-                .details-box strong {{
-                    font-weight: 700;
-                    color: #111827;
-                    min-width: 80px;
-                    display: inline-block;
-                }}
-                .requirements-box {{
-                    background: linear-gradient(to right, #fef3c7, #fde68a);
-                    border-left: 4px solid #f59e0b;
-                    padding: 20px;
-                    border-radius: 12px;
-                    margin: 24px 0;
-                }}
-                .requirements-box h3 {{
-                    margin: 0 0 12px 0;
-                    color: #92400e;
-                    font-size: 16px;
-                    font-weight: 700;
-                }}
-                .requirements-box ul {{
-                    margin: 0;
-                    padding-left: 20px;
-                    color: #78350f;
-                }}
-                .requirements-box li {{
-                    margin: 8px 0;
-                    font-size: 14px;
-                }}
-                .button {{ 
-                    display: inline-block; 
-                    padding: 16px 36px; 
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white; 
-                    text-decoration: none; 
-                    border-radius: 12px; 
-                    margin: 24px 0;
-                    font-weight: 700;
-                    font-size: 16px;
-                    box-shadow: 0 6px 20px rgba(102, 126, 234, 0.4);
-                    transition: all 0.3s;
-                }}
-                .button:hover {{
-                    transform: translateY(-2px);
-                    box-shadow: 0 8px 25px rgba(102, 126, 234, 0.5);
-                }}
-                .info-box {{
-                    background: linear-gradient(to right, #dbeafe, #bfdbfe);
-                    border-left: 4px solid #3b82f6;
-                    padding: 16px 20px;
-                    border-radius: 12px;
-                    margin: 24px 0;
-                }}
-                .info-box p {{
-                    margin: 0;
-                    color: #1e40af;
-                    font-weight: 600;
-                    font-size: 14px;
-                }}
-                .footer {{
-                    background: linear-gradient(to bottom, #f9fafb, #f3f4f6);
-                    padding: 24px 32px;
-                    text-align: center;
-                    border-top: 2px solid #e5e7eb;
-                }}
-                .footer p {{
-                    margin: 6px 0;
-                    color: #6b7280;
-                    font-size: 13px;
-                }}
-            </style>
-        </head>
-        <body>
-            <div class="container">
-                <div class="header">
-                    <div class="header-icon">🤖</div>
-                    <h2>AI Interview Invitation</h2>
-                    <p style="margin: 8px 0 0 0; opacity: 0.95; font-size: 15px;">You're invited for an AI-powered interview</p>
-                </div>
-                <div class="content">
-                    <p class="greeting">👋 Dear {applicant_name},</p>
-                    <p>Congratulations! You have been selected for an AI-powered interview for <strong>{round_name}</strong> at <strong>{org_name}</strong>.</p>
-                    
-                    <div style="text-align: center;">
-                        <span class="ai-badge">🤖 AI-POWERED INTERVIEW</span>
-                    </div>
-                    
-                    <div class="details-box">
-                        <p><strong>Round:</strong> {round_name}</p>
-                        <p><strong>Company:</strong> {org_name}</p>
-                        <p><strong>Duration:</strong> 15-20 minutes</p>
-                        <p><strong>Format:</strong> Real-time voice conversation with AI</p>
-                    </div>
-                    
-                    <div class="requirements-box">
-                        <h3>⚙️ Technical Requirements</h3>
-                        <ul>
-                            <li>Chrome or Edge browser (latest version recommended)</li>
-                            <li>Working microphone and speakers/headphones</li>
-                            <li>Stable internet connection</li>
-                            <li>Quiet environment for the interview</li>
-                            <li>Screen sharing permission (for recording purposes)</li>
-                        </ul>
-                    </div>
-                    
-                    <div class="info-box">
-                        <p>💡 The AI interviewer will ask you questions based on your resume and the job requirements. The interview will be recorded for evaluation purposes.</p>
-                    </div>
-                    
-                    <div style="text-align: center;">
-                        <a href="{interview_link}" class="button">Start AI Interview</a>
-                    </div>
-                    
-                    <p style="margin-top: 20px; font-size: 12px; color: #666;">
-                        If the button doesn't work, copy and paste this link into your browser:<br>
-                        {interview_link}
-                    </p>
-                    
-                    <p style="margin-top: 32px; padding-top: 24px; border-top: 2px solid #e5e7eb;">
-                        <strong>Best regards,</strong><br>
-                        <strong style="color: #667eea; font-size: 16px;">{org_name} Team</strong>
-                    </p>
-                </div>
-                <div class="footer">
-                    <p><strong>© 2024 PRISM</strong> - APEXNEURAL</p>
-                    <p>This is an automated AI interview invitation. Please ensure you meet the technical requirements before starting.</p>
-                </div>
-            </div>
-        </body>
-        </html>
-        """
-        
+        safe_name = esc(applicant_name)
+        safe_round = esc(round_name)
+        safe_org = esc(org_name)
+        body = (
+            paragraph(f"Dear {safe_name},")
+            + paragraph(
+                f"Congratulations! You have been selected for an AI-powered interview for "
+                f"<strong>{safe_round}</strong> at <strong>{safe_org}</strong>."
+            )
+            + info_table([
+                ("Round", safe_round),
+                ("Company", safe_org),
+                ("Duration", f"About {int(duration_minutes)} minutes" if duration_minutes else "15-20 minutes"),
+                ("Format", "Real-time voice conversation with AI"),
+            ])
+            + section_heading("Technical requirements")
+            + bullet_list([
+                "Chrome or Edge browser (latest version recommended)",
+                "Working microphone and speakers/headphones",
+                "Stable internet connection",
+                "Quiet environment for the interview",
+                "Screen sharing permission (for recording purposes)",
+            ])
+            + callout(
+                "The AI interviewer will ask you questions based on your resume and the job requirements. "
+                "The interview will be recorded for evaluation purposes.",
+                tone="info",
+            )
+            + button_row([("Start AI interview", interview_link, "primary")])
+            + link_fallback(interview_link)
+            + signature(f"{safe_org} Team")
+        )
+        html_content = render_email(
+            title="You're invited to an AI interview",
+            eyebrow="AI interview",
+            body_html=body,
+            preheader=f"{round_name} at {org_name}: start your AI interview when you're ready.",
+            footer_note=(
+                f"You received this because you applied for a role at {org_name} through PRISM. "
+                "Please make sure you meet the technical requirements before starting."
+            ),
+        )
+
         # Plain text version
-        message = f"""
-        Dear {applicant_name},
-        
-        Congratulations! You have been selected for an AI-powered interview for {round_name} at {org_name}.
-        
-        🤖 AI-POWERED INTERVIEW
-        
-        Interview Details:
-        - Round: {round_name}
-        - Company: {org_name}
-        - Duration: 15-20 minutes
-        - Format: Real-time voice conversation with AI
-        
-        Technical Requirements:
-        - Chrome or Edge browser (latest version)
-        - Working microphone and speakers/headphones
-        - Stable internet connection
-        - Quiet environment
-        - Screen sharing permission
-        
-        Click this link to start your interview: {interview_link}
-        
-        The AI interviewer will ask you questions based on your resume and the job requirements. The interview will be recorded for evaluation purposes.
-        
-        Best regards,
-        {org_name} Team
-        
-        © 2024 PRISM - APEXNEURAL
-        """
+        message = f"""Dear {applicant_name},
+
+Congratulations! You have been selected for an AI-powered interview for {round_name} at {org_name}.
+
+AI-POWERED INTERVIEW
+
+Interview Details:
+- Round: {round_name}
+- Company: {org_name}
+- Duration: {f"About {int(duration_minutes)} minutes" if duration_minutes else "15-20 minutes"}
+- Format: Real-time voice conversation with AI
+
+Technical Requirements:
+- Chrome or Edge browser (latest version)
+- Working microphone and speakers/headphones
+- Stable internet connection
+- Quiet environment
+- Screen sharing permission
+
+Click this link to start your interview: {interview_link}
+
+The AI interviewer will ask you questions based on your resume and the job requirements. The interview will be recorded for evaluation purposes.
+
+Best regards,
+{org_name} Team
+
+Sent by PRISM - ApexNeural
+"""
         
         if jd_file_path and os.path.exists(jd_file_path):
             success = send_email_with_attachment(

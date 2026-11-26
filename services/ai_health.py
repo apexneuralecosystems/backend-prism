@@ -71,9 +71,41 @@ def _send_alert(err: str, where: str) -> None:
         f"Technical detail: {err[:300]}\n\n"
         "You will get at most one such alert per hour.\n- PRISM"
     )
+    html_body = None
+    try:
+        from services.email_layout import render_email, paragraph, info_table, callout, esc
+        when = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())
+        billing = "https://platform.openai.com/settings/organization/billing"
+        body = (
+            paragraph("Hello,")
+            + paragraph("PRISM could not use its AI just now.")
+            + info_table([
+                ("Reason", esc(reason)),
+                ("Where", esc(where or "AI agent")),
+                ("Time (UTC)", esc(when)),
+            ])
+            + paragraph("While this lasts, candidates are asked to try again later and resumes are not scored.")
+            + callout(
+                f'<span style="font-family:Consolas,Menlo,monospace;font-size:12px;word-break:break-all;">{esc(err[:300])}</span>',
+                tone="neutral", title="Technical detail",
+            )
+            + paragraph("You will get at most one such alert per hour.", muted=True, size=13)
+        )
+        html_body = render_email(
+            title="AI is not working",
+            eyebrow="PRISM alert",
+            body_html=body,
+            button_text="Add credits / fix the key",
+            button_url=billing,
+            preheader=reason,
+            footer_note="You received this because you are the PRISM admin contact (AI_ALERT_EMAIL).",
+        )
+    except Exception as e:
+        print(f"[ai-alert] html render failed, sending plain text only: {e}")
     try:
         from services.email_service import send_mail
-        send_mail(to_emails=to, subject=subject, message=text, password=password, from_email=from_email)
+        send_mail(to_emails=to, subject=subject, message=text, password=password, from_email=from_email,
+                  html_content=html_body)
         print(f"[ai-alert] sent to {to}: {reason}")
     except Exception as e:
         print(f"[ai-alert] failed to send: {e}")
