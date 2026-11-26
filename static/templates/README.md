@@ -22,3 +22,7 @@ Email: [HR Email] | Phone: [HR Phone Number]
 Curly style is also supported: `{{COMPANY_NAME}}`, `{{CANDIDATE_NAME}}`, `{{ROLE}}`, `{{END_DATE}}`, `{{EMPLOYMENT_TYPE}}`, etc.
 
 Organization logo: set `logo_path` in organization data to an S3 URL or local path; it will be inserted in the header.
+
+## Included template
+
+`Offer_Letter_Template.docx` in this folder is the default PRISM offer letter (ships with the code). It uses the `{{...}}` placeholders above; the company logo from the organisation profile is added to the top automatically.
