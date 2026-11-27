@@ -4217,6 +4217,7 @@ async def get_job_applicants(
                         "round": webhook_data.get("round"),
                         "team": webhook_data.get("team"),
                         "location_type": webhook_data.get("location_type", "online"),
+                        "is_ai_interview": bool(webhook_data.get("is_ai_interview")),
                         "status": "invitation_sent",
                         "webhook_id": webhook_data.get("webhook_id"),
                         "sent_at": webhook_data.get("created_at")
@@ -4239,7 +4240,14 @@ async def get_job_applicants(
                 applicant["offer_letter_path"] = offer_webhook.get("offer_letter_path")
                 applicant["offer_responded_at"] = offer_webhook.get("responded_at")
 
+        _reviews = {}
+        async for _rv in review_requests_collection.find({"job_id": job_id}, {"_id": 0, "applicant_email": 1, "reviewer_email": 1, "status": 1, "created_at": 1, "decision": 1}).sort("created_at", 1):
+            _reviews[_rv.get("applicant_email")] = _rv  # latest wins
         for applicant in applicants:
+            _rv = _reviews.get(applicant.get("email"))
+            if _rv:
+                applicant["review_request"] = {"reviewer_email": _rv.get("reviewer_email"), "status": _rv.get("status"),
+                                               "decision": _rv.get("decision"), "requested_at": _rv.get("created_at")}
             for _r in applicant.get("ongoing_rounds") or []:
                 if isinstance(_r, dict) and "meeting_link" in _r:
                     _r["meeting_link"] = _real_meet_link(_r.get("meeting_link"))
@@ -4542,16 +4550,21 @@ async def apply_for_job(
             print(f"❌ [APPLY] Resume parse error: {e}")
             msg = str(e)
             from services.ai_health import is_ai_unavailable
-            if is_ai_unavailable(msg):
+            if is_ai_unavailable(msg) and _allow_apply_without_ai():
+                parsed_resume_data = {}
+            elif is_ai_unavailable(msg):
                 # Our AI service is down/busy - don't blame the candidate's resume
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail=AI_BUSY_MESSAGE
                 )
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Could not parse your resume. Please ensure the PDF contains readable text."
-            )
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Could not parse your resume. Please ensure the PDF contains readable text."
+                )
+        except HTTPException:
+            raise
         except Exception as e:
             print(f"❌ [APPLY] Resume parse error: {e}")
             raise HTTPException(
@@ -4559,11 +4572,12 @@ async def apply_for_job(
                 detail="Your resume could not be processed. Please re-upload a valid PDF."
             )
 
-        await user_data_collection.update_one(
-            {"user_email": current_user["email"]},
-            {"$set": {"parsed_resume_data": parsed_resume_data, "updated_at": datetime.utcnow()}},
-            upsert=True
-        )
+        if parsed_resume_data:  # never overwrite a saved profile with an empty result
+            await user_data_collection.update_one(
+                {"user_email": current_user["email"]},
+                {"$set": {"parsed_resume_data": parsed_resume_data, "updated_at": datetime.utcnow()}},
+                upsert=True
+            )
 
         # AI evaluation (same helper as Quick Apply / HR add): text report + structured scores
         try:
@@ -4667,6 +4681,14 @@ async def _resume_text(data: bytes, filename: str) -> str:
 
 
 AI_BUSY_MESSAGE = "Our system is busy right now. Please try again after some time."
+NO_AI_NOTE = "AI screening not available: the AI service could not be reached when this application was received."
+
+
+def _allow_apply_without_ai() -> bool:
+    """LOCAL TESTING ONLY: accept applications without AI screening (no score is made up).
+    Needs ALLOW_APPLY_WITHOUT_AI=1 AND local test mode, so it can never switch on in production."""
+    from services.test_mode import email_dry_run, safe_test_mode
+    return os.getenv("ALLOW_APPLY_WITHOUT_AI", "").strip() == "1" and (email_dry_run() or safe_test_mode())
 
 
 async def _parse_resume_safe(text: str) -> dict:
@@ -4678,6 +4700,8 @@ async def _parse_resume_safe(text: str) -> dict:
     except Exception as e:
         if is_ai_unavailable(e):
             print(f"[intake] AI unavailable: {str(e)[:200]}")
+            if _allow_apply_without_ai():
+                return {}
             raise IntakeError("ai_unavailable", AI_BUSY_MESSAGE)
         print(f"[intake] resume parse failed (continuing): {e}")
         return {}
@@ -4723,7 +4747,7 @@ async def _ai_assessment(job: dict, parsed: dict, additional_details: str):
     """
     from services.ai_health import is_ai_unavailable
     if not parsed:
-        return "", None
+        return (NO_AI_NOTE if _allow_apply_without_ai() else ""), None
     jd_text = await asyncio.to_thread(_read_text_from_static_file_or_s3, static_dir, job.get("file_path", "")) or ""
     if not jd_text:
         jd_text = (f"Job Role: {job.get('role', 'Info not given')}\n"
@@ -4739,11 +4763,15 @@ async def _ai_assessment(job: dict, parsed: dict, additional_details: str):
                                          job_description=jd_text, additional_info=info)
     except Exception as e:
         if is_ai_unavailable(e):
+            if _allow_apply_without_ai():
+                return NO_AI_NOTE, None
             raise IntakeError("ai_unavailable", AI_BUSY_MESSAGE)
         print(f"[assessment] failed (continuing without AI summary): {e}")
         return "", None
     jd_err = (result.get("jd_analysis") or {}).get("error")
     if jd_err and is_ai_unavailable(jd_err):
+        if _allow_apply_without_ai():
+            return NO_AI_NOTE, None
         raise IntakeError("ai_unavailable", AI_BUSY_MESSAGE)
     return result.get("report_text") or "", _structured_assessment(result)
 
@@ -5671,8 +5699,10 @@ async def get_free_slots(request: FreeSlotsRequest):
                 detail="No calendar links found for team members"
             )
         
-        # Get free slots from calendars
-        free_slots = get_group_free_slots(calendar_links, days=5)
+        # Get free slots from calendars: the next 30 days (Monday-Friday)
+        from services.calendar_service import working_days_in_next
+        _cal_stats: Dict[str, int] = {}
+        free_slots = get_group_free_slots(calendar_links, days=working_days_in_next(SLOT_SEARCH_CALENDAR_DAYS), stats=_cal_stats)
         
         # Get all booked slots for this organization and team
         # Find all submitted interviews for the same orgEmail and team
@@ -5714,10 +5744,14 @@ async def get_free_slots(request: FreeSlotsRequest):
             except Exception as e:
                 print(f"⚠️ Error sending no slots notification: {e}")
         
+        _all_unreadable = bool(_cal_stats.get("calendars")) and _cal_stats.get("unreadable") == _cal_stats.get("calendars")
         return {
             "success": True,
             "free_slots": available_slots,
-            "no_slots_available": no_slots
+            "no_slots_available": no_slots,
+            "days_checked": SLOT_SEARCH_CALENDAR_DAYS,
+            # why there are no slots: the interviewers' calendars could not be read, or everyone is busy
+            "no_slots_reason": ("calendar_unreadable" if _all_unreadable else "all_busy") if no_slots else None,
         }
         
     except HTTPException:
@@ -5728,6 +5762,9 @@ async def get_free_slots(request: FreeSlotsRequest):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Error getting free slots: {str(e)}"
         )
+
+
+SLOT_SEARCH_CALENDAR_DAYS = int(os.getenv("SLOT_SEARCH_CALENDAR_DAYS", "30") or 30)  # candidates can book up to 30 days ahead
 
 
 class SendInterviewFormRequest(BaseModel):
@@ -7536,7 +7573,7 @@ async def create_review_request(
                 detail="Missing required fields"
             )
 
-        await _require_org_job(job_id, current_user)
+        _review_job = await _require_org_job(job_id, current_user)
         _applied = await job_applied_collection.find_one({"job_id": job_id, "email": applicant_email}, {"resume_url": 1})
         if not _applied:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This candidate has not applied to this job")
@@ -7584,12 +7621,28 @@ async def create_review_request(
         password = os.getenv("EMAIL_PASSWORD")
         
         from services.email_layout import render_email, paragraph, info_table, callout, link, esc, text_to_html, signature
-        _rows = [("Name", esc(applicant_name)), ("Email", link("mailto:" + applicant_email, applicant_email))]
+        _role = (_review_job or {}).get("role") or "the open position"
+        _company = ((_review_job or {}).get("company") or {}).get("name") or ""
+        _org_doc = await organization_data_collection.find_one({"email": get_org_email(current_user)}, {"name": 1})
+        if _org_doc and _org_doc.get("name"):
+            _company = _org_doc["name"]
+        _jd_url = (_review_job or {}).get("file_path") or ""
+        _jd_link = (to_object_url(_jd_url) if is_s3_url(_jd_url) else "") if _jd_url else ""
+        _jd_path = _local_path_or_download_s3(static_dir, _jd_url) if _jd_url else None
+        _jd_name = f"Job_Description_{re.sub(r'[^A-Za-z0-9]+', '_', _role).strip('_') or 'Role'}{Path(_jd_path).suffix if _jd_path and Path(_jd_path).suffix else '.pdf'}"
+        _rows = [("Role", esc(_role))]
+        if _company:
+            _rows.append(("Company", esc(_company)))
+        if _jd_link:
+            _rows.append(("Job description", link(_jd_link, "View job description")))
+        _rows += [("Candidate", esc(applicant_name)), ("Email", link("mailto:" + applicant_email, applicant_email))]
         if resume_link and resume_link != "Not available":
             _rows.append(("Resume", link(resume_link, "View resume")))
         _body = (
             paragraph("Hello,")
-            + paragraph("You have been asked to review a candidate. Please look at the candidate's profile and submit your decision.")
+            + paragraph(f"You have been asked to review a candidate for the <strong>{esc(_role)}</strong> role"
+                        + (f" at <strong>{esc(_company)}</strong>" if _company else "")
+                        + ". The resume and the job description are attached. Please review them and submit your decision.")
             + info_table(_rows)
             + (callout(text_to_html(additional_details), tone="info", title="Additional details") if additional_details else "")
             + signature("PRISM Recruiting Team")
@@ -7600,7 +7653,7 @@ async def create_review_request(
             body_html=_body,
             button_text="Submit review decision",
             button_url=review_link,
-            preheader=f"Please review {applicant_name}",
+            preheader=f"Please review {applicant_name} for {_role}",
             footer_note="You received this because a recruiter asked you to review a candidate on PRISM.",
         )
         
@@ -7613,7 +7666,8 @@ async def create_review_request(
 
 Hello,
 
-You have been asked to review a candidate for a position.
+You have been asked to review a candidate for the {_role} role{(" at " + _company) if _company else ""}.
+Job description: {_jd_link or "attached"}
 
 Candidate Information:
 Name: {applicant_name}
@@ -7632,28 +7686,36 @@ PRISM Recruiting Team
                 detail="Email service not configured"
             )
         
-        # Send email with resume attachment if available
+        _review_subject = f"Review Request - {applicant_name} for {_role}"
+        _files = []
         if resume_file_path and resume_file_name:
+            _files.append((resume_file_path, resume_file_name))
+        if _jd_path:
+            _files.append((_jd_path, _jd_name))
+        # Send email with resume + job description attached when available
+        if _files:
             try:
-                email_sent = send_email_with_attachment(
+                from services.email_service import send_email_with_attachments
+                email_sent = send_email_with_attachments(
                     to_email=reviewer_email,
-                    subject=f"Review Request - {applicant_name}",
+                    subject=_review_subject,
                     html_content=html_body,
-                    attachment_path=resume_file_path,
-                    attachment_name=resume_file_name
+                    attachments=_files,
                 )
             finally:
-                if resume_url and is_s3_url(resume_url) and resume_file_path and str(resume_file_path).startswith(tempfile.gettempdir() or "/tmp"):
-                    try:
-                        os.unlink(resume_file_path)
-                    except Exception:
-                        pass
+                _tmp = tempfile.gettempdir() or "/tmp"
+                for _src, (_fp, _n) in zip(([resume_url] if resume_file_path and resume_file_name else []) + ([_jd_url] if _jd_path else []), _files):
+                    if _src and is_s3_url(_src) and str(_fp).startswith(_tmp):
+                        try:
+                            os.unlink(_fp)
+                        except Exception:
+                            pass
         else:
             # Fallback to send_mail if no resume file
             from services.email_service import send_mail
             email_sent = send_mail(
                 to_emails=reviewer_email,
-                subject=f"Review Request - {applicant_name}",
+                subject=_review_subject,
                 message=plain_text,
                 password=password,
                 from_email=from_email,

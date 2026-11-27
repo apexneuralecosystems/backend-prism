@@ -131,7 +131,14 @@ def is_slot_busy(slot_start: datetime, slot_end: datetime, busy_list: List[Tuple
     return False
 
 
-def get_group_free_slots(calendar_links: List[str], days: int = 5) -> Dict[str, List[Dict[str, Any]]]:
+def working_days_in_next(calendar_days: int) -> int:
+    """How many Monday-Friday days fall in the next `calendar_days` days (today included)."""
+    ist = pytz.timezone("Asia/Kolkata")
+    d = datetime.now(ist)
+    return sum(1 for i in range(calendar_days) if (d + timedelta(days=i)).weekday() < 5)
+
+
+def get_group_free_slots(calendar_links: List[str], days: int = 5, stats: Optional[Dict[str, int]] = None) -> Dict[str, List[Dict[str, Any]]]:
     """
     Get free time slots for a group of people (team)
     
@@ -157,6 +164,9 @@ def get_group_free_slots(calendar_links: List[str], days: int = 5) -> Dict[str, 
         if periods is None:
             continue  # calendar could not be read -> this person is not offered as available
         all_busy_periods[link] = periods
+    if stats is not None:
+        stats["calendars"] = len(calendar_links)
+        stats["unreadable"] = len(calendar_links) - len(all_busy_periods)
     if not all_busy_periods:
         return {}
     

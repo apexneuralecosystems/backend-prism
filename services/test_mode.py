@@ -13,6 +13,7 @@ from pathlib import Path
 
 _BACKEND_DIR = Path(__file__).resolve().parent.parent
 OUTBOX_DIR = _BACKEND_DIR / "outbox"
+_REAL_SMTP = None  # the real smtplib.SMTP, kept only for EMAIL_REAL_RECIPIENTS (local testing)
 LOCAL_S3_DIR = _BACKEND_DIR / "local_s3"
 
 
@@ -55,11 +56,15 @@ class _FakeSMTP:
 
     def send_message(self, msg, from_addr=None, to_addrs=None, *a, **k):
         to = to_addrs or msg.get("To", "unknown")
-        self._save(to, msg.as_string())
+        raw = msg.as_string()
+        self._save(to, raw)
+        _send_real_if_allowed(to, raw)
         return {}
 
     def sendmail(self, from_addr, to_addrs, msg, *a, **k):
-        self._save(to_addrs, msg if isinstance(msg, str) else msg.decode("utf-8", "replace"))
+        raw = msg if isinstance(msg, str) else msg.decode("utf-8", "replace")
+        self._save(to_addrs, raw)
+        _send_real_if_allowed(to_addrs, raw)
         return {}
 
     def quit(self):
@@ -69,14 +74,68 @@ class _FakeSMTP:
         pass
 
 
+def _allowed_real_recipients() -> set:
+    return {x.strip().lower() for x in os.getenv("EMAIL_REAL_RECIPIENTS", "").split(",") if x.strip()}
+
+
+def _send_real_if_allowed(to_addrs, raw: str) -> None:
+    """Local testing only: ALSO really send the email, but only to addresses listed in
+    EMAIL_REAL_RECIPIENTS (sent with REAL_FROM_EMAIL / REAL_EMAIL_PASSWORD). Everyone else
+    stays in the outbox. Does nothing unless EMAIL_REAL_RECIPIENTS is set."""
+    allowed = _allowed_real_recipients()
+    if not allowed:
+        return
+    import re
+    import email as email_lib
+    from email import policy
+    from email.mime.image import MIMEImage
+    if isinstance(to_addrs, str):
+        to_addrs = [x for x in re.split(r"[,;]", to_addrs)]
+    targets = sorted({str(t).strip().lower() for t in (to_addrs or []) if str(t).strip().lower() in allowed})
+    if not targets:
+        return
+    sender, password = os.getenv("REAL_FROM_EMAIL"), os.getenv("REAL_EMAIL_PASSWORD")
+    host, port = os.getenv("REAL_SMTP_SERVER") or "smtp.gmail.com", int(os.getenv("REAL_SMTP_PORT") or 587)
+    if not sender or not password:
+        print("📭 [EMAIL_REAL_RECIPIENTS] REAL_FROM_EMAIL / REAL_EMAIL_PASSWORD missing - not sent")
+        return
+    msg = email_lib.message_from_string(raw, policy=policy.default)
+    display = str(msg.get("From") or "").split("<")[0].strip().strip('"') or "PRISM"
+    del msg["From"]
+    msg["From"] = f"{display} <{sender}>"
+    # The logo URL points at this machine (localhost) - embed it so it shows in the inbox.
+    logo = Path(os.getenv("EMAIL_LOGO_FILE") or (_BACKEND_DIR.parent / "frontend-prism" / "public" / "brand" / "apexneural-logo.jpg"))
+    try:
+        html_part = next((p for p in msg.walk() if p.get_content_type() == "text/html"), None)
+        if html_part is not None and logo.exists() and "apexneural-logo.jpg" in html_part.get_content():
+            html = re.sub(r'src="[^"]*apexneural-logo\.jpg"', 'src="cid:prismlogo"', html_part.get_content())
+            html_part.set_content(html, subtype="html")
+            html_part.make_related()
+            html_part.add_related(logo.read_bytes(), maintype="image", subtype="jpeg", cid="<prismlogo>")
+    except Exception as e:  # never block the email because of the logo
+        print(f"📭 [EMAIL_REAL_RECIPIENTS] logo embed skipped: {e}")
+    try:
+        with _REAL_SMTP(host, port, timeout=30) as server:
+            server.starttls()
+            server.login(sender, password)
+            server.sendmail(sender, targets, msg.as_string())
+        print(f"📧 [EMAIL_REAL_RECIPIENTS] really sent to {', '.join(targets)}")
+    except Exception as e:
+        print(f"📭 [EMAIL_REAL_RECIPIENTS] real send failed: {e}")
+
+
 def install_email_dry_run():
     """Patch smtplib so no real email can leave this machine."""
     if not email_dry_run():
         return
     import smtplib
+    global _REAL_SMTP
+    _REAL_SMTP = smtplib.SMTP  # kept only for EMAIL_REAL_RECIPIENTS
     smtplib.SMTP = _FakeSMTP
     smtplib.SMTP_SSL = _FakeSMTP
     print("📭 EMAIL_DRY_RUN is ON: emails are saved to ./outbox and NOT sent")
+    if _allowed_real_recipients():
+        print(f"📧 EMAIL_REAL_RECIPIENTS: these addresses ALSO get the real email: {', '.join(sorted(_allowed_real_recipients()))}")
 
 
 class _Body:
