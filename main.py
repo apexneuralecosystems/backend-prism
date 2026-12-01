@@ -5046,7 +5046,7 @@ async def track_application(track_token: str):
             "office_days": job.get("office_days"),
             "status": applied.get("status", "applied"),
             "applied_at": applied.get("applied_at"),
-            "rounds": _candidate_round_timeline(applied, invites),
+            "rounds": _candidate_round_timeline(applied, invites, await _candidate_offers(applied["job_id"], applied["email"])),
         },
     }
 
@@ -5248,7 +5248,61 @@ def _real_meet_link(link) -> str:
     return link
 
 
-def _candidate_round_timeline(applied: dict, invites: list) -> list:
+async def _candidate_offers(job_id: str, email: str) -> list:
+    """Offers for the candidate timeline (newest last); replaced offers are left out."""
+    out = []
+    async for o in offer_webhook_collection.find(
+            {"job_id": job_id, "applicantEmail": email, "status": {"$ne": "superseded"}},
+            {"_id": 0, "status": 1, "created_at": 1, "responded_at": 1}).sort("created_at", 1):
+        out.append(o)
+    return out
+
+
+def _ist_text(value) -> str:
+    """'02 Dec 2026, 05:30 PM' in India time for a stored UTC datetime."""
+    if not isinstance(value, datetime):
+        return ""
+    return (value + timedelta(hours=5, minutes=30)).strftime("%d %b %Y, %I:%M %p")
+
+
+def _decision_steps(applied: dict, offers: list) -> list:
+    """Steps after the interview rounds: HR decision (after a final round), offer sent, offer response."""
+    steps = []
+    status = (applied.get("status") or "").lower()
+    had_final = any((pr.get("interview_outcome") or "").lower() == "final_review"
+                    for pr in applied.get("previous_rounds") or [])
+    if had_final or status in ("hr_decision_pending", "on_hold", "selected", "offer_sent", "offer_accepted"):
+        decided_at = _ist_text(applied.get("updated_at")) if status not in ("hr_decision_pending",) else ""
+        if status == "hr_decision_pending":
+            steps.append({"round": "Final decision", "mode": "Hiring team", "date": "", "time": "",
+                          "status": "invited", "result": "Waiting for the hiring team's decision"})
+        elif status == "on_hold":
+            steps.append({"round": "Final decision", "mode": "Hiring team", "date": decided_at, "time": "",
+                          "status": "invited", "result": "On hold"})
+        elif status in ("selected", "offer_sent", "offer_accepted"):
+            steps.append({"round": "Final decision", "mode": "Hiring team", "date": "" if offers else decided_at,
+                          "time": "", "status": "completed", "result": "Selected"})
+        elif status == "rejected" and had_final:
+            steps.append({"round": "Final decision", "mode": "Hiring team", "date": decided_at, "time": "",
+                          "status": "completed", "result": "Not selected"})
+    if offers:
+        last = offers[-1]
+        steps.append({"round": "Offer letter", "mode": "Offer", "date": _ist_text(last.get("created_at")), "time": "",
+                      "status": "completed", "result": "Offer sent - check your email"})
+        resp = (last.get("status") or "").lower()
+        if resp == "accepted":
+            steps.append({"round": "Offer response", "mode": "Offer", "date": _ist_text(last.get("responded_at")), "time": "",
+                          "status": "completed", "result": "Offer accepted"})
+        elif resp == "rejected":
+            steps.append({"round": "Offer response", "mode": "Offer", "date": _ist_text(last.get("responded_at")), "time": "",
+                          "status": "completed", "result": "Offer declined"})
+        else:
+            steps.append({"round": "Offer response", "mode": "Offer", "date": "", "time": "",
+                          "status": "invited", "result": "Waiting for your response"})
+    return steps
+
+
+def _candidate_round_timeline(applied: dict, invites: list, offers: list = None) -> list:
     """Round history for the candidate: what happened and when. No scores, comments or interviewer feedback."""
     rounds = []
     for pr in applied.get("previous_rounds") or []:
@@ -5268,15 +5322,7 @@ def _candidate_round_timeline(applied: dict, invites: list) -> list:
         elif outcome == "rejected":
             result = "Not selected"
         elif outcome == "final_review":
-            # the final round's line follows HR's decision
-            _app_status = (applied.get("status") or "")
-            result = {
-                "on_hold": "Completed - on hold",
-                "selected": "Completed - selected",
-                "offer_sent": "Completed - selected",
-                "offer_accepted": "Completed - selected",
-                "rejected": "Completed - not selected",
-            }.get(_app_status, "Completed - final decision pending")
+            result = "Completed"  # HR's decision is shown as its own step below
         else:
             result = "Completed"
         rounds.append({
@@ -5313,6 +5359,7 @@ def _candidate_round_timeline(applied: dict, invites: list) -> list:
     # Booked ("submitted") invites are already covered by ongoing_rounds above; nothing is shown
     # once the candidate is out of the process.
     if (applied.get("status") or "") in _CLOSED_CANDIDATE_STATUSES:
+        rounds.extend(_decision_steps(applied, offers or []))
         return rounds
     for inv in invites:
         st = inv.get("status")
@@ -5330,6 +5377,7 @@ def _candidate_round_timeline(applied: dict, invites: list) -> list:
         if is_ai and inv.get("interview_link"):
             entry["interview_link"] = inv.get("interview_link")
         rounds.append(entry)
+    rounds.extend(_decision_steps(applied, offers or []))
     return rounds
 
 
@@ -5371,7 +5419,7 @@ async def get_user_applied_jobs(current_user: dict = Depends(get_current_user)):
                     break
 
             invites = await _candidate_invites(job_id, current_user["email"])
-            rounds = _candidate_round_timeline(applied_job, invites)
+            rounds = _candidate_round_timeline(applied_job, invites, await _candidate_offers(job_id, current_user["email"]))
 
             if job_details:
                 # Convert ObjectId to string
