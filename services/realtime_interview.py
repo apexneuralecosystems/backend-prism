@@ -255,11 +255,32 @@ class RealtimeCallError(Exception):
         self.status_code = status_code
 
 
+_realtime_calls_made = 0
+
+
+def _realtime_budget_check() -> None:
+    """Hard cap on paid voice-interview connections (OPENAI_MAX_REALTIME_CALLS, unset = unlimited).
+    Every connection is logged to openai_calls.log."""
+    global _realtime_calls_made
+    cap = os.getenv("OPENAI_MAX_REALTIME_CALLS", "").strip()
+    if cap and _realtime_calls_made >= int(cap):
+        raise RealtimeCallError("AI interview limit reached for now. Please contact the recruiter.", status_code=429)
+    _realtime_calls_made += 1
+    try:
+        import time as _t
+        from pathlib import Path
+        with open(Path(__file__).resolve().parent.parent / "openai_calls.log", "a", encoding="utf-8") as f:
+            f.write(f"{_t.strftime('%H:%M:%S')} realtime call #{_realtime_calls_made} ({realtime_model()})" + chr(10))
+    except Exception:
+        pass
+
+
 async def create_call(api_key: str, sdp_offer: str, session_config: Dict[str, Any]) -> Tuple[str, Optional[str]]:
     """
     Send the browser's SDP offer to OpenAI. Returns (sdp_answer, call_id).
     Uses the "unified interface": multipart form with `sdp` and `session`.
     """
+    _realtime_budget_check()
     files = {
         "sdp": (None, sdp_offer, "application/sdp"),
         "session": (None, json.dumps(session_config), "application/json"),
