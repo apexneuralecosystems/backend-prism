@@ -37,6 +37,16 @@ for p in _CANDIDATE_PATHS:
     if p and os.path.isfile(p):
         FFMPEG_PATH = p
         break
+else:
+    # No ffmpeg on PATH (e.g. a dev machine): use the copy bundled with the imageio-ffmpeg package,
+    # otherwise the annotated face-check video stays in mp4v, which browsers cannot play.
+    import shutil as _shutil
+    if not _shutil.which("ffmpeg"):
+        try:
+            import imageio_ffmpeg as _iio_ffmpeg
+            FFMPEG_PATH = _iio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            pass
 
 try:
     from ultralytics import YOLO
@@ -783,7 +793,7 @@ def process_video(
                 [
                     FFMPEG_PATH, "-y", "-i", annotated_path,
                     "-c:v", "libx264", "-preset", "fast",
-                    "-pix_fmt", "yuv420p", h264_path
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", h264_path
                 ],
                 capture_output=True,
                 timeout=300,
