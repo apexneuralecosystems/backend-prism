@@ -592,9 +592,8 @@ async def send_interview_confirmation_emails(
         transcript_note = ""
         if transcript_url:
             transcript_note = (
-                '<p style="margin: 12px 0 8px 0; font-size: 14px;"><strong>An AI interview was conducted.</strong> '
-                'Read the full conversation:</p>'
-                + button_row([("View AI interview transcript", transcript_url, "secondary")])
+                '<p style="margin: 12px 0 0 0; font-size: 14px;"><strong>An AI interview was conducted.</strong> '
+                f'{link(transcript_url, "View transcript")}.</p>'
             )
         elif transcript_attachment_path and os.path.exists(transcript_attachment_path):
             transcript_note = '<p style="margin: 12px 0 0 0; font-size: 14px;"><strong>An AI interview was conducted.</strong> The transcript is attached to this email.</p>'

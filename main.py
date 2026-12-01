@@ -442,15 +442,17 @@ async def _get_previous_rounds_and_transcript(job_id: str, applicant_email: str,
 
 
 def _ai_interview_media_block(fb: dict) -> str:
-    """Email block for an AI interview round: one button that opens the face & eye check video (signed link, 7 days)."""
-    from services.email_layout import button_row
+    """Email line for an AI interview round: a text link that opens the face & eye check video in a new tab
+    (signed link, works for 7 days)."""
+    from services.email_layout import link
     fm = fb.get("face_eye_metrics") or {}
     video = fm.get("annotated_video_url") if not fm.get("error") else None
     if not video:
         return ""
     url = generate_presigned_url(video, expires_in=7 * 24 * 3600) or video
-    return (button_row([("Watch AI interview video", url, "primary")])
-            + "<p style=\"margin: -8px 0 16px 0; font-size: 12px; color: #64748b;\">Private link, works for 7 days.</p>")
+    return ("<p style=\"margin: -4px 0 16px 16px; font-size: 14px; color: #334155;\">"
+            f"<strong>AI interview video:</strong> {link(url, 'View AI interview video')} "
+            "<span style=\"color: #64748b; font-size: 12px;\">(opens in a new tab, link works for 7 days)</span></p>")
 
 
 def _read_text_from_static_file(static_dir: Path, relative_or_static_path: str) -> str:
