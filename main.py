@@ -5268,7 +5268,15 @@ def _candidate_round_timeline(applied: dict, invites: list) -> list:
         elif outcome == "rejected":
             result = "Not selected"
         elif outcome == "final_review":
-            result = "Completed - final decision pending"
+            # the final round's line follows HR's decision
+            _app_status = (applied.get("status") or "")
+            result = {
+                "on_hold": "Completed - on hold",
+                "selected": "Completed - selected",
+                "offer_sent": "Completed - selected",
+                "offer_accepted": "Completed - selected",
+                "rejected": "Completed - not selected",
+            }.get(_app_status, "Completed - final decision pending")
         else:
             result = "Completed"
         rounds.append({

@@ -51,9 +51,9 @@ _EVENTS = {
     ),
     "on_hold": (
         "Update on your application for {role} at {company}",
-        "Your application is under review",
-        "The final round for the <b>{role}</b> role at {company} is complete, and the hiring team is now reviewing your application. "
-        "They will share an update with you soon. No action is needed from you right now.",
+        "Your application is on hold",
+        "The final round for the <b>{role}</b> role at {company} is complete, and the hiring team has put your application "
+        "<b>on hold</b> for now. They will share an update with you soon. No action is needed from you right now.",
         "Application update",
     ),
     "selected": (
