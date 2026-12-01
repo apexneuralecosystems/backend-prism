@@ -442,35 +442,15 @@ async def _get_previous_rounds_and_transcript(job_id: str, applicant_email: str,
 
 
 def _ai_interview_media_block(fb: dict) -> str:
-    """Email block for an AI interview round: face & eye check video, full recording, and the camera check numbers.
-    Links are signed S3 links valid for 7 days."""
-    from services.email_layout import button_row, info_table, esc
+    """Email block for an AI interview round: one button that opens the face & eye check video (signed link, 7 days)."""
+    from services.email_layout import button_row
     fm = fb.get("face_eye_metrics") or {}
-    week = 7 * 24 * 3600
-    buttons = []
     video = fm.get("annotated_video_url") if not fm.get("error") else None
-    if video:
-        v = generate_presigned_url(video, expires_in=week) or video
-        buttons.append(("Watch face & eye check video", v, "primary"))
-    rec = fb.get("recording_path")
-    if rec:
-        r = generate_presigned_url(rec, expires_in=week) or rec
-        buttons.append(("Play full interview recording", r, "secondary"))
-    rows = []
-    if isinstance(fm.get("score"), (int, float)) and not fm.get("error"):
-        pct = lambda k: f"{round(fm[k])}%" if isinstance(fm.get(k), (int, float)) else "-"
-        rows = [("Face & attention score", f"<strong>{round(fm['score'])}/100</strong>"),
-                ("Only one person on camera", pct("single_face_pct")),
-                ("Another person / face seen", pct("multiple_faces_pct")),
-                ("No face on camera", pct("no_face_pct")),
-                ("Eyes open", pct("eye_open_pct"))]
-    if not buttons and not rows:
+    if not video:
         return ""
-    head = ("<p style=\"margin: 4px 0 8px 0; font-size: 14px; font-weight: 600; color: #334155;\">"
-            "AI interview recordings and camera check</p>")
-    note = ("<p style=\"margin: 0 0 16px 0; font-size: 12px; color: #64748b;\">"
-            "Video links are private and work for 7 days.</p>") if buttons else ""
-    return head + (info_table(rows) if rows else "") + (button_row(buttons) if buttons else "") + note
+    url = generate_presigned_url(video, expires_in=7 * 24 * 3600) or video
+    return (button_row([("Watch AI interview video", url, "primary")])
+            + "<p style=\"margin: -8px 0 16px 0; font-size: 12px; color: #64748b;\">Private link, works for 7 days.</p>")
 
 
 def _read_text_from_static_file(static_dir: Path, relative_or_static_path: str) -> str:
