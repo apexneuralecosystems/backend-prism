@@ -324,7 +324,9 @@ def _format_one_previous_round(pr: dict, index: int) -> str:
     """Format a single previous round as HTML with all details (scores, notes, outcome, etc.)."""
     round_name = pr.get("round", "Round")
     rtype = pr.get("type", "")
-    outcome = pr.get("interview_outcome", "Info not given")
+    _outcome_labels = {"proceed": "Cleared - move to next round", "selected": "Selected", "rejected": "Not selected",
+                       "reschedule": "Reschedule requested", "final_review": "Final round - HR to decide"}
+    outcome = _outcome_labels.get(pr.get("interview_outcome"), pr.get("interview_outcome") or "")
     candidate_attended = pr.get("candidate_attended", "")
     reason = html_module.escape((pr.get("reason") or "")[:2000])
     comments = html_module.escape((pr.get("comments") or "")[:5000])
@@ -341,11 +343,17 @@ def _format_one_previous_round(pr: dict, index: int) -> str:
     if interviewer_name or interviewer_email:
         parts.append(f"<p style=\"margin: 0 0 6px 0; font-size: 13px; color: #475569;\"><strong>Interviewer:</strong> {interviewer_name or 'Info not given'} ({interviewer_email or 'Info not given'})</p>")
     if interview_date or interview_time:
-        parts.append(f"<p style=\"margin: 0 0 6px 0; font-size: 13px; color: #475569;\"><strong>Date & time:</strong> {interview_date or ''} {interview_time or ''}</p>")
+        _when = f"{interview_date or ''} {interview_time or ''}".strip()
+        if _when and "IST" not in _when:
+            _when += " IST"
+        parts.append(f"<p style=\"margin: 0 0 6px 0; font-size: 13px; color: #475569;\"><strong>Date & time:</strong> {_when}</p>")
     if candidate_attended:
         parts.append(f"<p style=\"margin: 0 0 6px 0; font-size: 13px; color: #475569;\"><strong>Candidate attended:</strong> {candidate_attended}</p>")
 
-    parts.append(f"<p style=\"margin: 0 0 8px 0; font-size: 13px; color: #475569;\"><strong>Outcome:</strong> {outcome}</p>")
+    if rtype == "ai_interview":
+        parts.append("<p style=\"margin: 0 0 8px 0; font-size: 13px; color: #475569;\"><strong>Outcome:</strong> AI-scored - see the AI evaluation in PRISM</p>")
+    elif outcome:
+        parts.append(f"<p style=\"margin: 0 0 8px 0; font-size: 13px; color: #475569;\"><strong>Outcome:</strong> {html_module.escape(outcome)}</p>")
     if reason:
         parts.append(f"<p style=\"margin: 0 0 8px 0; font-size: 13px; color: #475569;\"><strong>Reason:</strong> {reason}</p>")
 
@@ -542,24 +550,15 @@ def _build_employees_data_from_org(static_dir: Path, org_data: Optional[Dict[str
     employees_details = org_data.get("employees_details", [])
     if not employees_details:
         return []
-    parser = ResumeParser()
     result = []
     for emp in employees_details:
         parsed = emp.get("parsed_resume_data") or emp.get("parsedResumeData")
         if isinstance(parsed, dict) and (parsed.get("Name") is not None or parsed.get("Education") is not None):
             result.append(parsed)
             continue
-        resume_url = (emp.get("resume_url") or emp.get("resumeUrl") or "").strip()
-        if not resume_url:
-            continue
-        resume_text = _read_text_from_static_file_or_s3(static_dir, resume_url)
-        if not resume_text or len(resume_text.strip()) < 10:
-            continue
-        try:
-            parsed = parser.parse(resume_text)
-            result.append(parsed)
-        except Exception as e:
-            print(f"⚠️ [APPLY] Employee resume parse skip: {e}")
+        # Not parsed when the employee was added: skip it here instead of paying for an AI parse
+        # on EVERY application (the result was never saved, so it repeated forever).
+        print(f"[APPLY] employee without parsed resume skipped for comparison: {emp.get('name') or emp.get('email') or '?'}")
     return result
 
 
@@ -5631,10 +5630,10 @@ class ScheduleInterviewRequest(BaseModel):
     team: str
 
 class FreeSlotsRequest(BaseModel):
-    orgEmail: str
-    orgName: str
-    teamName: str
-    webhook_id: Optional[str] = None  # Optional for validation
+    orgEmail: Optional[str] = None   # ignored: taken from the invite
+    orgName: Optional[str] = None    # ignored: taken from the invite / company profile
+    teamName: Optional[str] = None   # ignored: taken from the invite
+    webhook_id: Optional[str] = None  # required: the candidate's scheduling link
 
 @app.post("/api/get-free-slots")
 async def get_free_slots(request: FreeSlotsRequest):
@@ -5643,22 +5642,17 @@ async def get_free_slots(request: FreeSlotsRequest):
     Public endpoint - no authentication required (for applicant form)
     """
     try:
-        # Optional: Validate webhook_id if provided
-        if request.webhook_id:
-            webhook_record = await interview_webhook_collection.find_one({
-                "webhook_id": request.webhook_id
-            })
-            if not webhook_record:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Invalid webhook ID"
-                )
-            # Verify the webhook matches the request
-            if webhook_record.get("orgEmail") != request.orgEmail or webhook_record.get("team") != request.teamName:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Webhook data mismatch"
-                )
+        # Only a real scheduling link can see free times; company + team always come from that invite
+        webhook_record = await interview_webhook_collection.find_one({"webhook_id": request.webhook_id}) if request.webhook_id else None
+        if not webhook_record or webhook_record.get("is_ai_interview"):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail="This scheduling link is not valid. Please use the link from your email.")
+        if webhook_record.get("status") in ("cancelled",):
+            raise HTTPException(status_code=status.HTTP_410_GONE, detail="This interview link is no longer active.")
+        request.orgEmail = webhook_record.get("orgEmail") or ""
+        request.teamName = webhook_record.get("team") or ""
+        _org_doc = await organization_data_collection.find_one({"email": request.orgEmail}, {"name": 1})
+        request.orgName = (_org_doc or {}).get("name") or webhook_record.get("orgName") or ""
         
         # Fetch team data
         teams_data = await organization_teams_collection.find_one({
@@ -5668,7 +5662,7 @@ async def get_free_slots(request: FreeSlotsRequest):
         if not teams_data:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="Team data not found"
+                detail="Interview times can't be shown right now because the interview team isn't set up yet. Please contact the company or try this link again later."
             )
         
         # Find the specific team
@@ -5682,7 +5676,7 @@ async def get_free_slots(request: FreeSlotsRequest):
         if not target_team:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Team '{request.teamName}' not found"
+                detail="Interview times can't be shown right now because the interview team isn't set up yet. Please contact the company or try this link again later."
             )
         
         # Get calendar links from team members
@@ -5696,7 +5690,7 @@ async def get_free_slots(request: FreeSlotsRequest):
         if not calendar_links:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="No calendar links found for team members"
+                detail="Interview times can't be shown right now because the interview team isn't set up yet. Please contact the company or try this link again later."
             )
         
         # Get free slots from calendars: the next 30 days (Monday-Friday)
@@ -5733,18 +5727,27 @@ async def get_free_slots(request: FreeSlotsRequest):
         
         # If no slots available, send notification email to organization
         no_slots = len(available_slots) == 0
-        if no_slots:
+        _all_unreadable = bool(_cal_stats.get("calendars")) and _cal_stats.get("unreadable") == _cal_stats.get("calendars")
+        if no_slots and not webhook_record.get("no_slots_notified_at"):
+            # tell the company once per scheduling link (not on every page reload)
+            await interview_webhook_collection.update_one({"webhook_id": request.webhook_id},
+                                                          {"$set": {"no_slots_notified_at": datetime.utcnow()}})
             from services.email_service import send_no_slots_notification_email
             try:
+                _job = await _find_job_any_state(webhook_record.get("job_id")) or {}
                 await send_no_slots_notification_email(
                     org_email=request.orgEmail,
                     org_name=request.orgName,
-                    team_name=request.teamName
+                    team_name=request.teamName,
+                    days_checked=SLOT_SEARCH_CALENDAR_DAYS,
+                    reason="calendar_unreadable" if _all_unreadable else "all_busy",
+                    candidate_name=webhook_record.get("applicantName") or "",
+                    job_role=_job.get("role") or "",
+                    round_name=webhook_record.get("round") or "",
                 )
             except Exception as e:
                 print(f"⚠️ Error sending no slots notification: {e}")
         
-        _all_unreadable = bool(_cal_stats.get("calendars")) and _cal_stats.get("unreadable") == _cal_stats.get("calendars")
         return {
             "success": True,
             "free_slots": available_slots,
@@ -6080,6 +6083,7 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
     """
     Receive interview form submission from applicant
     """
+    _claimed_from = None  # status before we claimed this link (to undo on failure)
     try:
         # Find the webhook record
         webhook_record = await interview_webhook_collection.find_one({
@@ -6147,6 +6151,25 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
                 )
         
         end_datetime = selected_datetime + timedelta(minutes=30)
+
+        # Only real bookable times: Monday-Friday, 08:00-18:00 IST, in the future, within the booking window
+        _now_ist = datetime.now(ist)
+        if (selected_datetime.weekday() >= 5 or selected_datetime.hour < 8 or end_datetime.hour > 18
+                or (end_datetime.hour == 18 and end_datetime.minute > 0)
+                or selected_datetime <= _now_ist
+                or selected_datetime > _now_ist + timedelta(days=SLOT_SEARCH_CALENDAR_DAYS + 1)):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="This time slot is not available. Please choose one of the times shown.")
+
+        # Claim this link first, so two clicks / two tabs can never book twice
+        _claimed = await interview_webhook_collection.find_one_and_update(
+            {"webhook_id": request.webhook_id, "status": {"$nin": ["submitted", "cancelled", "submitting"]}},
+            {"$set": {"status": "submitting", "submitting_at": datetime.utcnow()}},
+        )
+        if not _claimed:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="This interview is already being scheduled or has already been scheduled.")
+        _claimed_from = _claimed.get("status") or "pending"
         
         # Check if slot is still available (double-check before booking)
         # Get all booked slots for this organization and team
@@ -6209,7 +6232,7 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
         if not interviewer_email:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Selected interviewer does not have an email address"
+                detail="This time slot can't be booked right now. Please choose another time or contact the company."
             )
         
         # Get location_type from webhook record (set by organization when sending invitation)
@@ -6285,13 +6308,26 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
         
         # Create calendar invite
         organizer_email = os.getenv("FROM_EMAIL") or os.getenv("FROM_email")
+        # Details every invite must carry: role, company, round, date, time (IST), where to join
+        _inv_job = await _find_job_any_state(job_id) or {}
+        _inv_role = _inv_job.get("role") or "the open role"
+        _inv_org = await organization_data_collection.find_one({"email": webhook_record.get("orgEmail")}, {"name": 1})
+        _inv_company = (_inv_org or {}).get("name") or webhook_record.get("orgName") or ""
+        _inv_round = webhook_record.get("round") or "Interview"
+        _inv_when_date = selected_datetime.strftime("%A, %d %B %Y")
+        _inv_when_time = f"{selected_datetime.strftime('%I:%M %p')} - {end_datetime.strftime('%I:%M %p')} IST"
+        _inv_where = (f"Address: {location}" if location_type == "offline" and location
+                      else (f"Meeting link: {meeting_link}" if meeting_link else "The meeting link will be shared by the company."))
+        _inv_desc = (f"{_inv_round} for {_inv_role}" + (f" at {_inv_company}" if _inv_company else "")
+                     + f"\nCandidate: {webhook_record.get('applicantName')}\nInterviewer: {interviewer_name}\n"
+                     + f"Date: {_inv_when_date}\nTime: {_inv_when_time}\n{_inv_where}")
         if organizer_email:
             ics_content = create_calendar_invite(
                 meeting_link=meeting_link,
                 start_datetime=selected_datetime,
                 end_datetime=end_datetime,
-                summary=f"Interview - {webhook_record.get('round')}",
-                description=f"Interview with {webhook_record.get('applicantName')} for {webhook_record.get('round')}",
+                summary=f"{_inv_round} - {_inv_role}" + (f" ({_inv_company})" if _inv_company else ""),
+                description=_inv_desc,
                 organizer_email=organizer_email,
                 attendee_emails=attendee_emails
             )
@@ -6305,16 +6341,29 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
                         msg = MIMEMultipart()
                         msg["From"] = organizer_email
                         msg["To"] = email_addr
-                        msg["Subject"] = f"Interview Invitation - {webhook_record.get('round')}"
-                        from services.email_layout import render_email, paragraph
+                        msg["Subject"] = (f"Calendar invite: {_inv_round} - {_inv_role}" + (f" at {_inv_company}" if _inv_company else "")
+                                          + f" - {selected_datetime.strftime('%d %b, %I:%M %p')} IST")
+                        from services.email_layout import render_email, paragraph, info_table, esc, link as _lnk
+                        _is_interviewer = email_addr == interviewer_email
+                        _rows = [("Role", esc(_inv_role))]
+                        if _inv_company:
+                            _rows.append(("Company", esc(_inv_company)))
+                        _rows += [("Round", esc(_inv_round)),
+                                  ("Candidate" if _is_interviewer else "Interviewer",
+                                   esc(webhook_record.get("applicantName") or "") if _is_interviewer else esc(interviewer_name or "")),
+                                  ("Date", esc(_inv_when_date)), ("Time", esc(_inv_when_time))]
+                        if location_type == "offline" and location:
+                            _rows.append(("Address", esc(location)))
+                        if meeting_link:
+                            _rows.append(("Meeting link" if location_type != "offline" else "Meeting link (backup)", _lnk(meeting_link, meeting_link)))
                         _alt = MIMEMultipart("alternative")
-                        _alt.attach(MIMEText("Please find the calendar invite attached. Open the invite.ics file to add the interview to your calendar.", "plain"))
+                        _alt.attach(MIMEText(_inv_desc.replace("\\n", "\n") + "\n\nThe calendar invite (invite.ics) is attached: open it to add the interview to your calendar.", "plain"))
                         _alt.attach(MIMEText(render_email(
-                            title=f"Interview invitation - {webhook_record.get('round')}",
+                            title=f"{_inv_round} - {_inv_role}",
                             eyebrow="Calendar invite",
-                            body_html=paragraph("Please find the calendar invite for this interview attached.")
-                                      + paragraph("Open the attached invite.ics file to add the interview to your calendar."),
-                            preheader="Calendar invite for your interview",
+                            body_html=info_table(_rows)
+                                      + paragraph("Open the attached invite.ics file to add this interview to your calendar."),
+                            preheader=f"{_inv_when_date}, {_inv_when_time}",
                             footer_note="You received this because you are part of this interview.",
                         ), "html"))
                         msg.attach(_alt)
@@ -6498,12 +6547,18 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
         }
         
     except HTTPException:
+        if _claimed_from is not None:  # booking did not finish: free the link again
+            await interview_webhook_collection.update_one(
+                {"webhook_id": request.webhook_id, "status": "submitting"}, {"$set": {"status": _claimed_from}})
         raise
     except Exception as e:
         print(f"❌ Error submitting interview form: {e}")
+        if _claimed_from is not None:
+            await interview_webhook_collection.update_one(
+                {"webhook_id": request.webhook_id, "status": "submitting"}, {"$set": {"status": _claimed_from}})
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error submitting interview form: {str(e)}"
+            detail="Something went wrong while scheduling. Please try again."
         )
 
 
@@ -7869,7 +7924,6 @@ async def submit_review_decision(
 # AI INTERVIEW ENDPOINTS
 # ============================================================================
 
-from services.ai_interview_service import AIInterviewAgent, MongoDBTranscriptStorage
 from fastapi import WebSocket, WebSocketDisconnect
 
 class StartAIInterviewRequest(BaseModel):
@@ -8018,6 +8072,25 @@ async def start_ai_interview(request: StartAIInterviewRequest):
             started_at = open_session["started_at"]
             settings = normalize_interview_settings(open_session.get("interview_settings") or settings)
         else:
+            # This invite already had a real interview (the candidate talked to the AI) and its time is over:
+            # do not open a new paid session. HR can send a new AI invite if a retry is wanted.
+            _used = await interview_feedback_collection.find_one(
+                {"invite_token": invite.get("webhook_id"), "type": "ai_interview", "connect_count": {"$gt": 0}}, {"_id": 1})
+            if _used:
+                raise HTTPException(status_code=410, detail="The time for this interview link has ended. Please contact the recruiter if you need another attempt.")
+            # A session that was opened but never connected (e.g. the mic check failed): reuse it, restart the clock
+            _unused = await interview_feedback_collection.find_one(
+                {"invite_token": invite.get("webhook_id"), "type": "ai_interview", "status": {"$in": ["incomplete", "in_progress"]}},
+                sort=[("started_at", -1)])
+            if _unused:
+                await interview_feedback_collection.update_one({"_id": _unused["_id"]}, {"$set": {"started_at": ist_now, "interview_settings": settings}})
+                return {
+                    "success": True, "session_id": _unused["feedback_id"], "resumed": False,
+                    "candidate_name": applicant.get("name", ""), "role": job.get("role", ""),
+                    "company": (job.get("company") or {}).get("name", ""),
+                    "round": invite.get("round") or "Initial Screening Round",
+                    "duration_minutes": settings["duration_minutes"], "remaining_seconds": int(settings["duration_minutes"] * 60),
+                }
             session_id = str(uuid.uuid4())
             resumed = False
             started_at = ist_now
@@ -8108,6 +8181,13 @@ async def ai_interview_rtc_connect(request: RTCConnectRequest):
         raise HTTPException(status_code=503, detail="AI interview service is not configured. Please contact the recruiter.")
 
     instructions = await _interview_instructions_for(feedback)
+    _previous_call = feedback.get("call_id")
+    if _previous_call:
+        try:
+            from services.realtime_interview import hangup_call
+            await hangup_call(api_key, _previous_call)
+        except Exception as _e:
+            print(f"[rtc-connect] could not end previous call {_previous_call}: {_e}")
     try:
         answer_sdp, call_id = await create_call(api_key, request.sdp, build_session_config(instructions))
     except RealtimeCallError as e:
@@ -8212,103 +8292,6 @@ async def save_ai_interview_calibration(request: SaveCalibrationRequest):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(e)
         )
-
-
-@app.websocket("/ws/ai-interview/{session_id}")
-async def ai_interview_websocket(websocket: WebSocket, session_id: str):
-    """
-    WebSocket endpoint for AI interview real-time audio streaming.
-    """
-    await websocket.accept()
-    print(f"🔗 AI Interview WebSocket connected: {session_id}")
-    
-    try:
-        # Get interview feedback record
-        feedback = await interview_feedback_collection.find_one({"feedback_id": session_id})
-        
-        if not feedback:
-            await websocket.close(code=1008, reason="Session not found")
-            return
-        
-        # Get JD and resume content for the agent
-        job_id = feedback.get("job_id")
-        email = feedback.get("applicant_email")
-        
-        # Fetch job and applicant details (similar to start endpoint)
-        job = None
-        for collection in [open_jobs_collection, ongoing_jobs_collection, closed_jobs_collection]:
-            job = await collection.find_one({"job_id": job_id})
-            if job:
-                break
-        
-        applicant = await job_applied_collection.find_one({
-            "job_id": job_id,
-            "email": email
-        })
-        
-        # Extract JD text (supports PDF, DOCX, TXT)
-        jd_text = _read_text_from_static_file_or_s3(static_dir, job.get("file_path", "")) if job else ""
-        if not jd_text and job:
-            jd_text = f"""Job Role: {job.get('role', 'Info not given')}
-Location: {job.get('location', 'Info not given')}
-Job Type: {job.get('job_type', 'Info not given')}
-Notes: {job.get('notes', 'Info not given')}"""
-        
-        # Extract resume text (supports PDF, DOCX, TXT); fallback to user_data if job_applied has no resume_url
-        resume_text = ""
-        if applicant:
-            resume_text = _read_text_from_static_file_or_s3(static_dir, applicant.get("resume_url", ""))
-            if not resume_text and applicant.get("email"):
-                user_profile = await user_data_collection.find_one({"user_email": applicant["email"]})
-                if user_profile:
-                    resume_text = _read_text_from_static_file_or_s3(
-                        static_dir,
-                        user_profile.get("resumeUrl") or user_profile.get("resume_url") or ""
-                    )
-        
-        # Verify OpenAI API key is loaded
-        openai_key = os.getenv("OPENAI_API_KEY")
-        if not openai_key:
-            print("❌ OPENAI_API_KEY not found in environment")
-            await websocket.close(code=1011, reason="OpenAI API key not configured")
-            return
-        
-        print("✅ OpenAI API Key loaded")
-        
-        # Create MongoDB storage
-        storage = MongoDBTranscriptStorage(interview_feedback_collection)
-        
-        # Create AI interview agent
-        agent = AIInterviewAgent(
-            openai_api_key=openai_key,
-            storage=storage,
-            jd_content=jd_text,
-            resume_content=resume_text
-        )
-        
-        print(f"✅ AIInterviewAgent initialized for session: {session_id}")
-        print(f"   JD length: {len(jd_text)} chars")
-        print(f"   Resume length: {len(resume_text)} chars")
-        if not jd_text:
-            print("⚠️ JD text empty: model will use job fields only. Check job.file_path and static file.")
-        if not resume_text:
-            print("⚠️ Resume text empty: model will have no resume. Check applicant.resume_url / user_data.resumeUrl and static file.")
-        
-        # Start the interview
-        print(f"🎤 Starting AI interview connection...")
-        await agent.connect(websocket, session_id=session_id, timeout_seconds=1200)
-        print(f"✅ AI interview completed for session: {session_id}")
-        
-    except WebSocketDisconnect:
-        print(f"🔌 AI Interview WebSocket disconnected: {session_id}")
-    except Exception as e:
-        print(f"❌ Error in AI interview WebSocket: {e}")
-        import traceback
-        traceback.print_exc()
-        try:
-            await websocket.close(code=1011, reason=str(e))
-        except:
-            pass
 
 
 @app.post("/api/ai-interview/save-recording")
@@ -8563,10 +8546,13 @@ async def complete_ai_interview(
         job_id = feedback.get("job_id")
         email = feedback.get("applicant_email")
 
-        await interview_feedback_collection.update_one(
-            {"feedback_id": session_id},
+        # Atomic: only the first "complete" call (auto-end, button, second tab) does the work
+        _done = await interview_feedback_collection.update_one(
+            {"feedback_id": session_id, "status": {"$ne": "completed"}},
             {"$set": {"status": "completed", "completed_at": ist_now}}  # IST
         )
+        if _done.modified_count == 0:
+            return {"success": True, "message": "Interview already completed"}
         feedback = await interview_feedback_collection.find_one({"feedback_id": session_id})
         round_name = feedback.get("round", "Initial Screening Round")
         recording_path = feedback.get("recording_path", "")

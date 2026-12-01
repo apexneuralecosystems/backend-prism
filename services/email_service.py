@@ -654,7 +654,13 @@ async def send_interview_confirmation_emails(
 async def send_no_slots_notification_email(
     org_email: str,
     org_name: str,
-    team_name: str
+    team_name: str,
+    days_checked: int = 30,
+    reason: str = "all_busy",
+    candidate_name: str = "",
+    job_role: str = "",
+    round_name: str = "",
+    unreadable_members: list = None,
 ) -> bool:
     """
     Send email to organization when no interview slots are available
@@ -668,20 +674,34 @@ async def send_no_slots_notification_email(
             return False
         
         safe_team = esc(team_name)
+        unreadable = reason == "calendar_unreadable"
+        who = [("Candidate", esc(candidate_name))] if candidate_name else []
+        if job_role:
+            who.append(("Role", esc(job_role)))
+        if round_name:
+            who.append(("Round", esc(round_name)))
+        who.append(("Team", safe_team))
+        if unreadable:
+            problem = (f"A candidate opened their scheduling link, but PRISM could not read the calendars of the "
+                       f"<strong>{safe_team}</strong> team, so no interview times could be shown.")
+            actions = [
+                "<strong>Check each member's Calendar link</strong> in Team settings (it must be the iCal address ending in .ics)"
+                + (f": {esc(', '.join(unreadable_members))}" if unreadable_members else ""),
+                "Ask the candidate to open the same scheduling link again after fixing the links",
+            ]
+        else:
+            problem = (f"All members of <strong>{safe_team}</strong> are busy for the next {int(days_checked)} days, "
+                       "so the candidate could not pick an interview time.")
+            actions = [
+                f"<strong>Add more team members</strong> to {safe_team} or free up time in their calendars",
+                "<strong>Coordinate manually</strong> with the candidate for another time",
+            ]
         body = (
             paragraph(f"Dear {esc(org_name)} Team,")
-            + callout(
-                f"All team members in <strong>{safe_team}</strong> are currently busy for the next 5 working days. "
-                "No interview slots are available for scheduling at this time.",
-                tone="warning",
-                title="No slots available",
-            )
-            + section_heading("Recommended actions")
-            + bullet_list([
-                f"<strong>Add more team members</strong> to {safe_team} to increase availability",
-                "<strong>Wait and retry</strong> scheduling after some time when slots open up",
-                "<strong>Manual coordination</strong> with applicants for alternative arrangements",
-            ])
+            + callout(problem, tone="warning", title="Calendars could not be read" if unreadable else "No slots available")
+            + info_table(who)
+            + section_heading("What to do")
+            + bullet_list(actions)
             + paragraph(
                 "This is an automated notification sent when the system detects no available interview slots.",
                 muted=True, size=13,
@@ -692,7 +712,8 @@ async def send_no_slots_notification_email(
             title="No interview slots available",
             eyebrow="Scheduling alert",
             body_html=body,
-            preheader=f"All members of {team_name} are busy for the next 5 working days.",
+            preheader=(f"PRISM could not read the {team_name} team's calendars." if unreadable
+                       else f"All members of {team_name} are busy for the next {int(days_checked)} days."),
             footer_note=f"You received this because you manage interview scheduling for {org_name} on PRISM.",
         )
 
@@ -701,13 +722,12 @@ No Interview Slots Available
 
 Dear {org_name} Team,
 
-Alert: All team members in {team_name} are currently busy for the next 5 working days.
-No interview slots are available for scheduling.
+{("PRISM could not read the calendars of the " + team_name + " team, so no interview times could be shown.") if unreadable else ("All members of " + team_name + " are busy for the next " + str(int(days_checked)) + " days, so no interview times could be shown.")}
+Candidate: {candidate_name or "-"}   Role: {job_role or "-"}   Round: {round_name or "-"}
 
-Recommendation:
-- Add more team members to {team_name} to increase availability
-- Or wait for some time and try scheduling again
-- Or manually coordinate with applicants for alternative arrangements
+What to do:
+- {"Check each member's Calendar link in Team settings (iCal address ending in .ics)" if unreadable else "Add more team members or free up time in their calendars"}
+- Coordinate with the candidate if needed
 
 This notification is sent automatically when the system detects no available slots.
 
@@ -715,7 +735,8 @@ Best regards,
 PRISM System
 """
 
-        subject = f"No Interview Slots Available - {team_name}"
+        subject = (f"Action needed: {team_name} calendars could not be read" if unreadable
+                   else f"No interview slots available - {team_name}") + (f" ({candidate_name})" if candidate_name else "")
         
         return send_mail(
             to_emails=org_email,
