@@ -3847,6 +3847,30 @@ async def update_job_application_date(
     return {"success": True, "message": "Application close date updated"}
 
 
+@app.post("/api/organization-jobpost/{job_id}/pause")
+async def pause_job_applications(
+    job_id: str,
+    paused: bool = Body(..., embed=True),
+    current_user: dict = Depends(get_current_user),
+):
+    """Pause or resume new applications for an open job (date and limit stay the same)."""
+    if current_user.get("user_type") != "organization":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only organizations can manage jobs")
+    org_email = get_org_email(current_user)
+    job = await open_jobs_collection.find_one({"job_id": job_id, "company.email": org_email})
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found or not open")
+    if not can_edit_job(job, current_user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You don't have permission to manage this job")
+    await open_jobs_collection.update_one(
+        {"job_id": job_id, "company.email": org_email},
+        {"$set": {"applications_paused": bool(paused),
+                  "applications_paused_at": datetime.utcnow() if paused else None,
+                  "updated_at": datetime.utcnow()}})
+    return {"success": True, "applications_paused": bool(paused),
+            "message": "Applications paused" if paused else "Applications resumed"}
+
+
 @app.post("/api/organization-jobpost/{job_id}/increase-limit")
 async def increase_job_applicant_limit(
     job_id: str,
@@ -4575,6 +4599,8 @@ async def apply_for_job(
                 detail="Job not found"
             )
 
+        if job_details.get("applications_paused"):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=APPLICATIONS_PAUSED_MESSAGE)
         # Enforce applicant intake limit (if configured) before heavy processing
         applicant_limit = job_details.get("applicant_limit")
         if isinstance(applicant_limit, int) and applicant_limit > 0:
@@ -4772,6 +4798,7 @@ async def _resume_text(data: bytes, filename: str) -> str:
 
 
 AI_BUSY_MESSAGE = "Our system is busy right now. Please try again after some time."
+APPLICATIONS_PAUSED_MESSAGE = ("Applications for this role are paused at the moment. The hiring team is reviewing the candidates who have already applied. Please check back later.")
 NO_AI_NOTE = "AI screening not available: the AI service could not be reached when this application was received."
 
 
@@ -4895,6 +4922,8 @@ async def _intake_application(*, job_id: str, allow_ongoing: bool, name: str, em
     job, coll = await _job_for_intake(job_id, allow_ongoing)
     if not job:
         raise IntakeError("job_closed", "This job is not accepting applications")
+    if job.get("applications_paused") and source == "quick_apply":
+        raise IntakeError("paused", APPLICATIONS_PAUSED_MESSAGE)
     limit = job.get("applicant_limit")
     if isinstance(limit, int) and limit > 0 and len(job.get("applied_candidates") or []) >= limit:
         raise IntakeError("limit", "Applicant limit reached for this job (increase the limit in Job Posting)")
@@ -4928,6 +4957,8 @@ async def _intake_commit(*, job_id, allow_ongoing, name, email, phone, resume_ur
     job, coll = await _job_for_intake(job_id, allow_ongoing)
     if not job:
         raise IntakeError("job_closed", "This job is not accepting applications")
+    if job.get("applications_paused") and source == "quick_apply":
+        raise IntakeError("paused", APPLICATIONS_PAUSED_MESSAGE)
     limit = job.get("applicant_limit")
     if isinstance(limit, int) and limit > 0 and len(job.get("applied_candidates") or []) >= limit:
         raise IntakeError("limit", "Applicant limit reached for this job (increase the limit in Job Posting)")
@@ -5012,7 +5043,7 @@ async def quick_apply(
             additional_details=(additional_details or "").strip()[:2000],
         )
     except IntakeError as e:
-        code = {"duplicate": 409, "job_closed": 404, "limit": 400, "ai_unavailable": 503}.get(e.code, 400)
+        code = {"duplicate": 409, "job_closed": 404, "limit": 400, "ai_unavailable": 503, "paused": 409}.get(e.code, 400)
         detail = ("You have already applied for this job with this email." if e.code == "duplicate" else e.message)
         if e.code == "limit":
             detail = "Applicant intake limit reached for this job. Please contact the HR team."
