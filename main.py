@@ -6328,6 +6328,7 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
                 end_datetime=end_datetime,
                 summary=f"{_inv_round} - {_inv_role}" + (f" ({_inv_company})" if _inv_company else ""),
                 description=_inv_desc,
+                uid=f"interview-{request.webhook_id}@prism",
                 organizer_email=organizer_email,
                 attendee_emails=attendee_emails
             )
@@ -6560,6 +6561,89 @@ async def submit_interview_form(request: SubmitInterviewFormRequest):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Something went wrong while scheduling. Please try again."
         )
+
+async def _on_interview_rescheduled(feedback_record: dict, job_id: str, applicant_email: str, round_name: str) -> None:
+    """Interviewer asked to reschedule: remove the old event from both calendars and tell HR to send a new invite."""
+    import pytz
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+    from services.calendar_service import create_calendar_invite
+    from services.email_layout import render_email, paragraph, info_table, esc
+    try:
+        wid = feedback_record.get("webhook_id")
+        webhook = await interview_webhook_collection.find_one({"webhook_id": wid}) if wid else None
+        job = await _find_job_any_state(job_id) or {}
+        role = job.get("role") or "the open role"
+        org_email = (webhook or {}).get("orgEmail") or (job.get("company") or {}).get("email") or ""
+        org = await organization_data_collection.find_one({"email": org_email}, {"name": 1}) if org_email else None
+        company = (org or {}).get("name") or (job.get("company") or {}).get("name") or ""
+        cand_name = feedback_record.get("applicant_name") or (webhook or {}).get("applicantName") or applicant_email
+        interviewer = feedback_record.get("interviewer_email") or (webhook or {}).get("interviewer_email") or ""
+        when = ""
+        organizer = os.getenv("FROM_EMAIL") or os.getenv("FROM_email")
+        password = os.getenv("EMAIL_PASSWORD")
+        # 1) cancel the old calendar event (same UID as the original invite)
+        if webhook and webhook.get("selected_datetime") and organizer and password:
+            ist = pytz.timezone("Asia/Kolkata")
+            start = datetime.fromisoformat(webhook["selected_datetime"])
+            start = ist.localize(start) if start.tzinfo is None else start
+            end = start + timedelta(minutes=30)
+            when = f"{start.astimezone(ist).strftime('%A, %d %B %Y, %I:%M %p')} IST"
+            ics = create_calendar_invite(
+                meeting_link=webhook.get("meeting_link") or "", start_datetime=start, end_datetime=end,
+                summary=f"Cancelled: {round_name} - {role}", description="This interview time is cancelled. A new time will be sent.",
+                organizer_email=organizer, attendee_emails=[e for e in (applicant_email, interviewer) if e],
+                uid=f"interview-{wid}@prism", method="CANCEL", sequence=1)
+            for addr in [e for e in (applicant_email, interviewer) if e]:
+                try:
+                    msg = MIMEMultipart()
+                    msg["From"] = organizer
+                    msg["To"] = addr
+                    msg["Subject"] = f"Cancelled: {round_name} - {role}" + (f" at {company}" if company else "") + f" ({when})"
+                    alt = MIMEMultipart("alternative")
+                    alt.attach(MIMEText(f"The interview on {when} is cancelled and will be rescheduled. "
+                                        "A new invitation with a new time will follow. The attached update removes the old time from your calendar.", "plain"))
+                    alt.attach(MIMEText(render_email(
+                        title=f"{round_name} - {role}: time cancelled",
+                        eyebrow="Calendar update",
+                        body_html=info_table([("Role", esc(role)), ("Round", esc(round_name)),
+                                              ("Candidate" if addr == interviewer else "Company", esc(cand_name if addr == interviewer else company or "-")),
+                                              ("Cancelled time", esc(when))])
+                                  + paragraph("This interview time is cancelled and will be rescheduled. A new invitation with a new time will follow.")
+                                  + paragraph("Open the attached file to remove the old time from your calendar."),
+                        preheader=f"Interview on {when} cancelled - it will be rescheduled",
+                        footer_note="You received this because you are part of this interview.",
+                    ), "html"))
+                    msg.attach(alt)
+                    part = MIMEText(ics, "calendar;method=CANCEL")
+                    part.add_header("Content-Disposition", "attachment; filename=cancel.ics")
+                    msg.attach(part)
+                    with smtplib.SMTP("smtp.gmail.com", 587) as server:
+                        server.starttls()
+                        server.login(organizer, password)
+                        server.sendmail(organizer, addr, msg.as_string())
+                except Exception as e:
+                    print(f"⚠️ Could not send calendar cancellation to {addr}: {e}")
+        # 2) tell HR to send a new invite
+        if org_email:
+            from services.email_service import send_mail
+            html = render_email(
+                title="Interview needs a new time",
+                eyebrow="Action needed",
+                body_html=paragraph("The interviewer marked this interview as <strong>reschedule required</strong>. "
+                                    "The candidate has been told a new time will follow, and the old time was removed from both calendars.")
+                          + info_table([("Candidate", esc(cand_name)), ("Role", esc(role)), ("Round", esc(round_name)),
+                                        ("Interviewer", esc(interviewer or "-")), ("Original time", esc(when or "-"))])
+                          + paragraph("Next step: open <strong>Manage Jobs &gt; Conduct Rounds</strong> and send a new invitation for this round."),
+                preheader=f"{cand_name}: {round_name} needs a new time",
+                footer_note=f"You received this because you manage hiring for {company or 'your company'} on PRISM.",
+            )
+            send_mail(to_emails=org_email, subject=f"Reschedule needed: {cand_name} - {round_name} ({role})",
+                      message=f"The interviewer asked to reschedule {cand_name}'s {round_name} for {role}"
+                              + (f" (was {when})" if when else "") + ". Send a new invitation from Manage Jobs > Conduct Rounds.",
+                      password=password, from_email=organizer, html_content=html)
+    except Exception as e:
+        print(f"⚠️ Reschedule follow-up failed: {e}")
 
 
 class InterviewFeedbackRequest(BaseModel):
@@ -6849,6 +6933,8 @@ async def submit_interview_feedback(request: InterviewFeedbackRequest):
         if _event:
             await _notify_candidate_for_job(job_id, applicant_email, _event, round_name=round_name or "",
                                             name=feedback_record.get("applicant_name", ""))
+        if request.candidate_attended == "reschedule":
+            await _on_interview_rescheduled(feedback_record, job_id, applicant_email, round_name or "")
 
         # Mark feedback as submitted
         await interview_feedback_collection.update_one(

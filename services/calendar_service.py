@@ -299,7 +299,10 @@ def create_calendar_invite(
     summary: str,
     description: str,
     organizer_email: str,
-    attendee_emails: List[str]
+    attendee_emails: List[str],
+    uid: Optional[str] = None,
+    method: str = "REQUEST",
+    sequence: int = 0,
 ) -> str:
     """
     Create ICS calendar invite content
@@ -316,17 +319,23 @@ def create_calendar_invite(
     end_str = end_utc.strftime("%Y%m%dT%H%M%SZ")
     
     import uuid
-    uid = str(uuid.uuid4())
+    # A fixed UID per booking lets a later METHOD:CANCEL remove exactly this event from calendars
+    uid = uid or f"{uuid.uuid4()}@prism"
+    method = (method or "REQUEST").upper()
+    status_line = "STATUS:CANCELLED" if method == "CANCEL" else "STATUS:CONFIRMED"
     
     attendees_lines = "\n".join([f"ATTENDEE:mailto:{email}" for email in attendee_emails])
     
     ics = f"""BEGIN:VCALENDAR
 VERSION:2.0
 CALSCALE:GREGORIAN
-METHOD:REQUEST
+METHOD:{method}
 BEGIN:VEVENT
 DTSTART:{start_str}
 DTEND:{end_str}
+DTSTAMP:{datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")}
+SEQUENCE:{int(sequence)}
+{status_line}
 SUMMARY:{summary}
 UID:{uid}
 DESCRIPTION:{description}
