@@ -6741,7 +6741,15 @@ async def submit_interview_feedback(request: InterviewFeedbackRequest):
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Feedback has already been submitted for this interview"
             )
-        
+        if request.candidate_attended == "yes":
+            _final = bool(feedback_record.get("is_final_round"))
+            if request.interview_outcome == "final_review" and _final:
+                request.interview_outcome = "proceed"  # older form: same meaning (HR decides)
+            if request.interview_outcome not in ("proceed", "rejected"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Please choose Proceed or Rejected. Only HR can select a candidate (after the final round).")
+
         job_id = feedback_record.get("job_id")
         applicant_email = feedback_record.get("applicant_email")
         round_name = feedback_record.get("round")
@@ -6854,7 +6862,7 @@ async def submit_interview_feedback(request: InterviewFeedbackRequest):
                     }
                 )
         
-        elif feedback_record.get("is_final_round"):  # final round, attended: review only, HR decides
+        elif feedback_record.get("is_final_round") and request.interview_outcome != "rejected":  # final round went well: HR decides
             round_details["scores"] = {
                 "technical_configuration": request.technical_configuration,
                 "technical_customization": request.technical_customization,
@@ -6987,8 +6995,8 @@ async def submit_interview_feedback(request: InterviewFeedbackRequest):
         elif request.candidate_attended == "reschedule":
             _event = "round_rescheduled"
         else:
-            _event = "" if feedback_record.get("is_final_round") else \
-                {"rejected": "rejected", "proceed": "round_cleared", "selected": "selected"}.get(request.interview_outcome, "")
+            _event = "" if (feedback_record.get("is_final_round") and request.interview_outcome != "rejected") else \
+                {"rejected": "rejected", "proceed": "round_cleared"}.get(request.interview_outcome, "")
         if _event:
             await _notify_candidate_for_job(job_id, applicant_email, _event, round_name=round_name or "",
                                             name=feedback_record.get("applicant_name", ""))
@@ -7012,7 +7020,7 @@ async def submit_interview_feedback(request: InterviewFeedbackRequest):
                         "teamwork": request.teamwork,
                         "attitude": request.attitude,
                         "comments": request.comments or "",
-                        "interview_outcome": "final_review" if (feedback_record.get("is_final_round") and request.candidate_attended == "yes") else request.interview_outcome
+                        "interview_outcome": "final_review" if (feedback_record.get("is_final_round") and request.candidate_attended == "yes" and request.interview_outcome != "rejected") else request.interview_outcome
                     }
                 }
             }
