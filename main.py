@@ -3460,6 +3460,9 @@ async def get_payment_history(
                 "currency": payment.get("currency", "USD"),
                 "num_credits": payment.get("num_credits", 0),
                 "description": payment.get("description", ""),
+                "type": payment.get("type", "purchase"),
+                "credit_type": payment.get("credit_type", "job_post"),
+                "job_id": payment.get("job_id"),
                 "status": payment.get("status", "unknown"),
                 "created_at": payment.get("created_at"),
                 "updated_at": payment.get("updated_at"),
@@ -3494,6 +3497,22 @@ async def get_payment_history(
 # Applicant intake limit pricing (job credits -> max candidates)
 # Model: 50 applicants consume 1 job credit (rounded up).
 DEFAULT_APPLICANT_LIMIT = 50
+
+
+async def _record_credit_event(org_email: str, credits: int, description: str, credit_type: str = "job_post",
+                               job_id: Optional[str] = None) -> None:
+    """Add a line to the company's transaction history for credits used (negative) or returned (positive)."""
+    if not credits:
+        return
+    try:
+        await payments_collection.insert_one({
+            "org_email": org_email, "type": "refund" if credits > 0 else "usage", "credit_type": credit_type,
+            "num_credits": int(credits), "amount": 0, "currency": "", "status": "completed",
+            "description": description, "job_id": job_id,
+            "created_at": datetime.utcnow(), "updated_at": datetime.utcnow(),
+        })
+    except Exception as e:
+        print(f"⚠️ Could not record credit event: {e}")
 
 
 def get_applicant_limit_credits(limit: int) -> int:
@@ -3734,6 +3753,8 @@ async def create_job_post(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                                 detail="Not enough credits to post this job. Please buy credits.")
         new_credits = _after.get("credits", 0)
+        await _record_credit_event(org_email, -credits_required,
+                                   f"Posted job '{role}' (up to {applicant_limit} applicants)", "job_post", job_id)
 
         print(f"✅ [POST /api/organization-jobpost] Job created: {job_id}, Credits remaining: {new_credits}")
 
@@ -3951,6 +3972,9 @@ async def increase_job_applicant_limit(
         if _paid.modified_count == 0:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                                 detail="Not enough credits to increase the limit. Please buy credits.")
+        await _record_credit_event(org_email, -extra_required,
+                                   f"Raised intake limit for '{job.get('role', 'job')}' from {current_limit} to {new_applicant_limit}",
+                                   "job_post", job_id)
 
     # Update job with new limit
     await open_jobs_collection.update_one(
@@ -3968,6 +3992,50 @@ async def increase_job_applicant_limit(
         "message": "Applicant intake limit increased",
         "new_applicant_limit": new_applicant_limit,
     }
+
+
+@app.post("/api/organization-jobpost/{job_id}/decrease-limit")
+async def decrease_job_applicant_limit(
+    job_id: str,
+    new_applicant_limit: int = Body(..., embed=True),
+    current_user: dict = Depends(get_current_user),
+):
+    """Lower the applicant limit of an open job. It can never go below the people who already applied.
+    Unused credits (50 applicants = 1 credit) go back to the company and are shown in the transaction history."""
+    if current_user.get("user_type") != "organization":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only organizations can modify applicant limits")
+    org_email = get_org_email(current_user)
+    job = await open_jobs_collection.find_one({"job_id": job_id, "company.email": org_email})
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found or not open")
+    if not can_edit_job(job, current_user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You don't have permission to manage this job")
+    current_limit = job.get("applicant_limit") or DEFAULT_APPLICANT_LIMIT
+    applied_now = len(job.get("applied_candidates") or [])
+    if new_applicant_limit >= current_limit:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The new limit must be lower than the current limit.")
+    if new_applicant_limit < max(1, applied_now):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"{applied_now} people have already applied, so the limit cannot be lower than {max(1, applied_now)}.")
+    # one safe step: only lower it if nobody pushed the count above the new limit in the meantime
+    res = await open_jobs_collection.update_one(
+        {"job_id": job_id, "company.email": org_email, "applicant_limit": job.get("applicant_limit"),
+         "$expr": {"$lte": [{"$size": {"$ifNull": ["$applied_candidates", []]}}, new_applicant_limit]}},
+        {"$set": {"applicant_limit": new_applicant_limit, "updated_at": datetime.utcnow()}},
+    )
+    if res.modified_count == 0:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="New applications arrived while saving. Please refresh and try again.")
+    refund = max(0, get_applicant_limit_credits(current_limit) - get_applicant_limit_credits(new_applicant_limit))
+    if refund:
+        await users_collection.update_one({"email": org_email},
+                                          {"$inc": {"credits": refund}, "$set": {"updated_at": datetime.utcnow()}})
+        await _record_credit_event(org_email, refund,
+                                   f"Intake limit for '{job.get('role', 'job')}' lowered from {current_limit} to {new_applicant_limit} - unused credits returned",
+                                   "job_post", job_id)
+    return {"success": True, "new_applicant_limit": new_applicant_limit, "credits_returned": refund,
+            "message": (f"Limit lowered to {new_applicant_limit}. {refund} credit{'s' if refund != 1 else ''} returned."
+                        if refund else f"Limit lowered to {new_applicant_limit}. No credits returned (same credit tier).")}
 
 
 @app.put("/api/organization-jobpost/{job_id}/close")
@@ -6190,10 +6258,14 @@ async def send_interview_form(
             else:
                 # On successful AI interview invitation, deduct 1 AI interview credit
                 if is_ai_interview:
-                    await users_collection.update_one(
+                    _ai_paid = await users_collection.update_one(
                         {"email": org_email, "ai_interview_credits": {"$gte": 1}},
                         {"$inc": {"ai_interview_credits": -1}, "$set": {"updated_at": datetime.utcnow()}},
                     )
+                    if _ai_paid.modified_count:
+                        await _record_credit_event(org_email, -1,
+                                                   f"AI interview sent to {request.applicantName} ({request.round})",
+                                                   "ai_interview", request.job_id)
         except Exception as e:
             print(f"❌ Error sending interview form email: {e}")
             print(f"⚠️ Warning: Email sending failed for {request.applicantEmail}, but status has been updated")
