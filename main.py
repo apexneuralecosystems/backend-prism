@@ -441,18 +441,75 @@ async def _get_previous_rounds_and_transcript(job_id: str, applicant_email: str,
 
 
 
+def _media_token(feedback_id: str, kind: str) -> str:
+    """Signature for a lifetime AI-interview media link (cannot be guessed or changed to another interview)."""
+    import hmac, hashlib
+    key = (os.getenv("JWT_SECRET_KEY") or os.getenv("JWT_ACCESS_SECRET") or "prism-media").encode()
+    return hmac.new(key, f"{feedback_id}:{kind}".encode(), hashlib.sha256).hexdigest()[:40]
+
+
+def _media_link(feedback_id: str, kind: str) -> str:
+    base = (os.getenv("BACKEND_PUBLIC_URL") or os.getenv("BACKEND_URL") or "").strip().rstrip("/")
+    return f"{base}/api/media/ai-interview/{feedback_id}/{kind}?t={_media_token(feedback_id, kind)}"
+
+
 def _ai_interview_media_block(fb: dict) -> str:
-    """Email line for an AI interview round: a text link that opens the face & eye check video in a new tab
-    (signed link, works for 7 days)."""
+    """Email lines for an AI interview round: transcript + face & eye check video. The links never expire:
+    each click goes through PRISM, which opens the file with a fresh short-lived S3 link."""
     from services.email_layout import link
-    fm = fb.get("face_eye_metrics") or {}
-    video = fm.get("annotated_video_url") if not fm.get("error") else None
-    if not video:
+    fid = fb.get("feedback_id")
+    if not fid:
         return ""
-    url = generate_presigned_url(video, expires_in=7 * 24 * 3600) or video
-    return ("<p style=\"margin: -4px 0 16px 16px; font-size: 14px; color: #334155;\">"
-            f"<strong>AI interview video:</strong> {link(url, 'View AI interview video')} "
-            "<span style=\"color: #64748b; font-size: 12px;\">(opens in a new tab, link works for 7 days)</span></p>")
+    style = "margin: -4px 0 6px 16px; font-size: 14px; color: #334155;"
+    out = ['<div data-prism-ai-media="1" style="margin: 0 0 16px 0;">']
+    if fb.get("transcript"):
+        out.append(f'<p style="{style}"><strong>An AI interview was conducted.</strong> '
+                   f'{link(_media_link(fid, "transcript"), "View transcript")}</p>')
+    fm = fb.get("face_eye_metrics") or {}
+    if fm.get("annotated_video_url") and not fm.get("error"):
+        out.append(f'<p style="{style}"><strong>AI interview video:</strong> '
+                   f'{link(_media_link(fid, "video"), "View AI interview video")} '
+                   '<span style="color: #64748b; font-size: 12px;">(opens in a new tab)</span></p>')
+    out.append("</div>")
+    return "".join(out) if len(out) > 2 else ""
+
+
+@app.get("/api/media/ai-interview/{feedback_id}/{kind}")
+async def open_ai_interview_media(feedback_id: str, kind: str, t: str = ""):
+    """Lifetime link from emails: checks the signature, then shows the transcript or opens the video."""
+    import hmac
+    from fastapi.responses import RedirectResponse, HTMLResponse
+    if kind not in ("video", "transcript") or not hmac.compare_digest(t or "", _media_token(feedback_id, kind)):
+        raise HTTPException(status_code=404, detail="This link is not valid.")
+    fb = await interview_feedback_collection.find_one({"feedback_id": feedback_id, "type": "ai_interview"})
+    if not fb:
+        raise HTTPException(status_code=404, detail="Interview not found.")
+    if kind == "video":
+        fm = fb.get("face_eye_metrics") or {}
+        url = fm.get("annotated_video_url")
+        if not url:
+            raise HTTPException(status_code=404, detail="The interview video is not available.")
+        signed = generate_presigned_url(url, expires_in=3600) or url
+        return RedirectResponse(signed, status_code=302)
+    job = await _find_job_any_state(fb.get("job_id")) or {}
+    rows = []
+    for m in fb.get("transcript") or []:
+        who = "AI interviewer" if m.get("role") == "assistant" else (fb.get("applicant_name") or "Candidate")
+        rows.append(f"<div class='m {'ai' if m.get('role') == 'assistant' else 'c'}'><b>{html_module.escape(who)}</b>"
+                    f"<p>{html_module.escape(m.get('text') or '')}</p></div>")
+    title = f"AI interview transcript - {fb.get('applicant_name') or ''}"
+    meta = " | ".join(x for x in [job.get("role") or "", fb.get("round") or "",
+                                  str(fb.get("started_at") or "")[:16]] if x)
+    page = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{html_module.escape(title)}</title><style>
+body{{font-family:Arial,Helvetica,sans-serif;background:#f6f6f3;color:#15171a;margin:0;padding:24px}}
+.w{{max-width:760px;margin:0 auto;background:#fff;border:1px solid #e3e3de;border-radius:12px;padding:24px}}
+h1{{font-size:20px;margin:0 0 4px}} .meta{{color:#5f6670;font-size:13px;margin:0 0 20px}}
+.m{{border-radius:10px;padding:10px 14px;margin:0 0 10px;max-width:85%}} .m p{{margin:4px 0 0;line-height:1.55}}
+.ai{{background:#f0f0ec}} .c{{background:#e7f5f3;margin-left:auto}} b{{font-size:12px;color:#5f6670}}
+</style></head><body><div class="w"><h1>{html_module.escape(title)}</h1><p class="meta">{html_module.escape(meta)}</p>
+{''.join(rows) or '<p>No transcript was saved for this interview.</p>'}</div></body></html>"""
+    return HTMLResponse(page)
 
 
 def _read_text_from_static_file(static_dir: Path, relative_or_static_path: str) -> str:

@@ -51,8 +51,16 @@ def frontend_base_url() -> str:
 
 
 def logo_url() -> str:
+    # A public address email clients can always load (e.g. the logo in S3). Falls back to the website.
+    explicit = (os.getenv("EMAIL_LOGO_URL") or "").strip()
+    if explicit:
+        return explicit
     base = frontend_base_url()
     return f"{base}/brand/apexneural-logo.jpg" if base else ""
+
+
+def support_email() -> str:
+    return (os.getenv("SUPPORT_EMAIL") or "hr@apexneural.com").strip()
 
 
 # ---- Building blocks ------------------------------------------------------
@@ -242,6 +250,7 @@ def render_email(
 <tr><td class="px" bgcolor="#fafafa" style="background:#fafafa;padding:20px 40px;border:1px solid {BORDER};border-radius:0 0 12px 12px;">
 <p style="margin:0 0 4px;font-family:{FONT};font-size:12px;line-height:1.5;color:{MUTED};font-weight:600;">Sent by PRISM - ApexNeural</p>
 <p style="margin:0;font-family:{FONT};font-size:12px;line-height:1.5;color:{MUTED};">{note}</p>
+<p style="margin:8px 0 0;font-family:{FONT};font-size:12px;line-height:1.5;color:{MUTED};">For any issues, contact <a href="mailto:{esc(support_email())}" style="color:{PRIMARY};text-decoration:underline;">{esc(support_email())}</a></p>
 </td></tr>
 </table>
 <!--[if mso]></td></tr></table><![endif]-->

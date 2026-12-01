@@ -590,7 +590,9 @@ async def send_interview_confirmation_emails(
         if not section_content or is_first_round:
             section_content = "<p style=\"margin: 0;\"><strong>Previous rounds:</strong> This is the first round.</p>"
         transcript_note = ""
-        if transcript_url:
+        if "data-prism-ai-media" in section_content:
+            pass  # transcript + video links are already shown under the AI interview round
+        elif transcript_url:
             transcript_note = (
                 '<p style="margin: 12px 0 0 0; font-size: 14px;"><strong>An AI interview was conducted.</strong> '
                 f'{link(transcript_url, "View transcript")}.</p>'
