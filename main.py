@@ -5601,6 +5601,8 @@ async def get_single_job(
             )
         job["_id"] = str(job["_id"])
         job["applicant_count"] = len(job.get("applied_candidates") or [])
+        _lim = job.get("applicant_limit")
+        job["intake_limit_reached"] = bool(isinstance(_lim, int) and _lim > 0 and job["applicant_count"] >= _lim)
         for _f in _CANDIDATE_HIDDEN_JOB_FIELDS:
             job.pop(_f, None)
         # Check if current user has already applied (for candidates)
