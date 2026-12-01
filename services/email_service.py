@@ -1203,7 +1203,7 @@ async def send_ai_interview_invitation_email(
             + section_heading("Technical requirements")
             + bullet_list([
                 "Chrome or Edge browser (latest version recommended)",
-                "Working microphone and speakers/headphones",
+                "Working microphone and your laptop or phone speaker (no headphones needed)",
                 "Stable internet connection",
                 "Quiet environment for the interview",
                 "Screen sharing permission (for recording purposes)",
@@ -1243,7 +1243,7 @@ Interview Details:
 
 Technical Requirements:
 - Chrome or Edge browser (latest version)
-- Working microphone and speakers/headphones
+- Working microphone and your laptop or phone speaker (no headphones needed)
 - Stable internet connection
 - Quiet environment
 - Screen sharing permission

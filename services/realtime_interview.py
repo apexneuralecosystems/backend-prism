@@ -238,7 +238,7 @@ def build_session_config(instructions: str) -> Dict[str, Any]:
         "output_modalities": ["audio"],
         "audio": {
             "input": {
-                "noise_reduction": {"type": os.getenv("OPENAI_REALTIME_NOISE_REDUCTION", "near_field")},
+                "noise_reduction": {"type": os.getenv("OPENAI_REALTIME_NOISE_REDUCTION", "far_field")},  # far_field: laptop/phone speaker + built-in mic (candidates are asked not to use headphones)
                 "transcription": {
                     # gpt-4o-transcribe: more accurate than whisper-1 and streams words live (transcription.delta)
                     "model": os.getenv("OPENAI_REALTIME_TRANSCRIBE_MODEL", "gpt-4o-transcribe"),
