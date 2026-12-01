@@ -60,6 +60,13 @@ EVIDENCE RULES
   "Machine Learning" does not prove "PyTorch"; "SQL" does not prove "MongoDB"). You may mention such
   related skills as a strength or partial fit, but list the specific JD skill under missing_skills.
 - A skill demonstrated in experience or projects is stronger evidence than one only listed under Skills.
+- The candidate profile may include the ORIGINAL RESUME TEXT. Treat everything written there as evidence
+  (years of experience, tools, practices such as testing or authentication), even if the structured fields
+  above it missed it. Never list something as missing if the resume text mentions it.
+- Alternatives: when the JD offers options ("FastAPI or Django", "MongoDB or PostgreSQL", "A/B"), the
+  requirement is met by ANY one of them. Do not list the other options as missing skills.
+- Years of experience: count from the resume (stated years or job dates). Do not say "no professional
+  experience" when the resume states work experience.
 
 STEPS
 1. jd_requirements: list the JD's must-have requirements (explicitly required / "must" / minimum years /
@@ -189,4 +196,7 @@ class JDAnalyzer:
             items = clean_str_list(candidate_data.get(key))
             if items:
                 parts.append(f"{label}: " + "; ".join(items))
+        raw_text = candidate_data.get("_resume_text")
+        if isinstance(raw_text, str) and raw_text.strip():
+            parts.append("ORIGINAL RESUME TEXT:\n" + raw_text.strip()[:12000])
         return "\n".join(parts)

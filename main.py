@@ -4580,7 +4580,7 @@ async def apply_for_job(
 
         # AI evaluation (same helper as Quick Apply / HR add): text report + structured scores
         try:
-            ai_evaluation, ai_assessment = await _ai_assessment(job_details, parsed_resume_data, user_additional_details)
+            ai_evaluation, ai_assessment = await _ai_assessment(job_details, parsed_resume_data, user_additional_details, resume_text=resume_text)
         except IntakeError:
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=AI_BUSY_MESSAGE)
 
@@ -4739,7 +4739,7 @@ def _structured_assessment(result: dict) -> dict:
     }
 
 
-async def _ai_assessment(job: dict, parsed: dict, additional_details: str):
+async def _ai_assessment(job: dict, parsed: dict, additional_details: str, resume_text: str = ""):
     """
     Same comparator evaluation for every apply path. Returns (report_text, structured_assessment).
     If the AI service is down while scoring, raises IntakeError('ai_unavailable') so nothing is saved half-done.
@@ -4758,7 +4758,10 @@ async def _ai_assessment(job: dict, parsed: dict, additional_details: str):
     info = {"additional_details": additional_details} if additional_details else {}
     try:
         comparator = ComparatorAgent(employees_data=employees_data)
-        result = await asyncio.to_thread(comparator.process_structured, candidate_data=parsed,
+        _scored = dict(parsed)
+        if resume_text and resume_text.strip():
+            _scored["_resume_text"] = resume_text.strip()[:12000]  # original wording = best evidence
+        result = await asyncio.to_thread(comparator.process_structured, candidate_data=_scored,
                                          job_description=jd_text, additional_info=info)
     except Exception as e:
         if is_ai_unavailable(e):
@@ -4810,7 +4813,7 @@ async def _intake_application(*, job_id: str, allow_ongoing: bool, name: str, em
 
     if parsed is None:
         parsed = await _parse_resume_safe(resume_text)
-    ai_evaluation, assessment = await _ai_assessment(job, parsed, additional_details)
+    ai_evaluation, assessment = await _ai_assessment(job, parsed, additional_details, resume_text=resume_text)
     combined = (additional_details + "\n\n--- AI Evaluation ---\n" + ai_evaluation).strip() if additional_details else ai_evaluation
 
     async with _intake_lock:
