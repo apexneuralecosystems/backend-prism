@@ -8,6 +8,7 @@ Returns (all keys always present):
     sub_scores         : {skills_match, experience_relevance, project_relevance, education_fit} 0-100
     matched_skills, missing_skills, missing_must_have, strengths, gaps : list[str]
 """
+import os
 from typing import Any, Dict, List
 
 from .output_formatter import (
@@ -35,12 +36,19 @@ JD_WEIGHTS = {
 }
 MUST_HAVE_CAP = 59  # any missing must-have requirement => at most "maybe"
 
+REQUIREMENT_ITEM = obj(
+    {
+        "requirement": STR,
+        "importance": {"type": "string", "enum": ["must_have", "nice_to_have"]},
+        "status": {"type": "string", "enum": ["met", "partial", "missing"]},
+        "evidence": STR,
+    }
+)
+
 JD_SCHEMA = obj(
     {
-        "jd_requirements": obj({"must_have": STR_LIST, "nice_to_have": STR_LIST}),
-        "matched_skills": STR_LIST,
-        "missing_skills": STR_LIST,
-        "missing_must_have": STR_LIST,
+        "requirements": {"type": "array", "items": REQUIREMENT_ITEM},
+        "candidate_years_experience": STR,
         "sub_scores": obj({k: INT for k in JD_WEIGHTS}),
         "strengths": STR_LIST,
         "gaps": STR_LIST,
@@ -48,44 +56,41 @@ JD_SCHEMA = obj(
     }
 )
 
-JD_SYSTEM_PROMPT = """You are an experienced technical recruiter screening a candidate's resume against a Job Description (JD).
-Be fair, evidence-based and consistent: two similar resumes must get similar scores.
+JD_SYSTEM_PROMPT = """You are a senior technical recruiter screening a candidate against a Job Description (JD).
+Judge like an experienced engineer would: by what the candidate has actually BUILT and DONE, not by keyword matching.
+Be fair, evidence-based and consistent: two similar resumes must get similar results.
 
 EVIDENCE RULES
-- Use ONLY what is written in the JD and the candidate profile. Never invent experience, skills,
-  employers, years or achievements. If something is not in the profile, the candidate does not have it.
-- Equivalent names count as a match (e.g. "sklearn" = "scikit-learn", "Postgres" = "PostgreSQL",
-  "JS" = "JavaScript", "K8s" = "Kubernetes").
-- A broader or related skill is NOT a match for a specific one (e.g. "Python" does not prove "Django";
-  "Machine Learning" does not prove "PyTorch"; "SQL" does not prove "MongoDB"). You may mention such
-  related skills as a strength or partial fit, but list the specific JD skill under missing_skills.
-- A skill demonstrated in experience or projects is stronger evidence than one only listed under Skills.
-- The candidate profile may include the ORIGINAL RESUME TEXT. Treat everything written there as evidence
-  (years of experience, tools, practices such as testing or authentication), even if the structured fields
-  above it missed it. Never list something as missing if the resume text mentions it.
-- Alternatives: when the JD offers options ("FastAPI or Django", "MongoDB or PostgreSQL", "A/B"), the
-  requirement is met by ANY one of them. Do not list the other options as missing skills.
-- Years of experience: count from the resume (stated years or job dates). Do not say "no professional
-  experience" when the resume states work experience.
+- Use ONLY the JD and the candidate profile (structured fields AND the original resume text). Never invent anything.
+- Judge by MEANING. Work that clearly requires a skill proves it, even if the exact JD words are not used. Examples:
+  building an LLM / GenAI application or voice agent with the OpenAI or Gemini API proves "integrating AI/LLM APIs";
+  building a production FastAPI or Django backend proves "REST API design"; deploying on AWS with Docker proves
+  "Docker" and "AWS"; a listed tool in the Skills section counts as at least "partial".
+- Equivalent names count as the same skill ("Postgres" = "PostgreSQL", "K8s" = "Kubernetes", "DRF" = "Django REST Framework").
+- Alternatives: when the JD offers options ("FastAPI or Django", "MongoDB or PostgreSQL", "A/B"), treat them as ONE
+  requirement that is "met" if the candidate has ANY of the options.
+- A broader skill does not prove a different specific tool (plain "Python" does not prove "Django"), but it can make
+  the requirement "partial".
+- Do not mark something "missing" if the resume mentions it anywhere. Use "partial" when the evidence is thin.
+- Years of experience: compute from the job dates in the resume relative to TODAY'S DATE given below
+  ("Present" means today). Count full-time roles fully and internships at half. A requirement like "2+ years" that the
+  candidate nearly meets (for example 1.5 to 2 years) is "partial", not "missing".
 
 STEPS
-1. jd_requirements: list the JD's must-have requirements (explicitly required / "must" / minimum years /
-   required degree) and nice-to-have ones (preferred / "plus" / "good to have"). Short phrases.
-2. matched_skills: JD skills/tools the candidate demonstrably has. missing_skills: JD skills/tools not found.
-   missing_must_have: must-have requirements that are not satisfied (including years of experience or degree).
-3. sub_scores (integers 0-100):
-   - skills_match: share and importance of JD skills matched (must-haves weigh most).
-   - experience_relevance: relevance, seniority and years of the candidate's work experience to the role.
-     Internships count partially; no relevant experience for an experienced role => below 30.
-   - project_relevance: how directly projects/work prove the JD skills with concrete outcomes.
-   - education_fit: degree/specialization fit against the JD (if the JD states no education
-     requirement, score 70 for any relevant degree, 50 if none is listed).
-   Bands: 85-100 fully meets with strong evidence; 70-84 meets with minor gaps; 50-69 partial;
-   30-49 weak; 0-29 little or no evidence.
-4. strengths: 2-5 specific, evidence-backed points (name the skill/company/project).
-   gaps: 1-5 specific missing or weak areas relative to the JD (empty list only if there are truly none).
-5. summary: at most 2 sentences for a recruiter: overall fit, the main strength and the main gap.
-   No generic praise.
+1. requirements: list EVERY requirement from the JD (must-have = required / "must"; nice-to-have = "good to have" /
+   "plus" / preferred). For each: status met / partial / missing, and evidence = a short quote or concrete reference
+   from the resume (company, project, skill list) that proves it, or "No evidence in the resume" when missing.
+2. candidate_years_experience: e.g. "about 1.7 years (1 year 4 months full-time + 4-month internship)".
+3. sub_scores (integers 0-100), consistent with step 1:
+   - skills_match: how many JD skills are met (must-haves weigh most; partial counts half).
+   - experience_relevance: how relevant and how long the work experience is for THIS role (scope, ownership,
+     production impact count, not only years).
+   - project_relevance: how directly the projects/work prove the JD skills with real outcomes.
+   - education_fit: degree fit (if the JD states no education requirement: 70 for a relevant degree, 50 if none).
+   Bands: 85-100 fully meets with strong evidence; 70-84 meets with minor gaps; 50-69 partial; 30-49 weak; 0-29 none.
+4. strengths: 2-5 specific, evidence-backed points (name the project/company/skill).
+   gaps: only REAL gaps from step 1 (status missing or partial). Never call something a gap if it was "met".
+5. summary: at most 2 sentences for a recruiter: overall fit, main strength, main real gap. No generic praise.
 """
 
 
@@ -93,7 +98,9 @@ class JDAnalyzer:
     """Analyzes candidate fit with a job description."""
 
     def __init__(self, model_name: str = None, temperature: float = 0.0, client: Any = None):
-        self.model_name = model_name or resolve_model("OPENAI_JD_ANALYZER_MODEL")
+        # Matching a resume to a JD needs real reasoning (meaning, not keywords): a stronger model by default.
+        # About 1-2 US cents per application. Override with OPENAI_JD_ANALYZER_MODEL.
+        self.model_name = model_name or (os.getenv("OPENAI_JD_ANALYZER_MODEL") or "").strip() or "gpt-4.1"
         self.temperature = temperature
         self._client = client
 
@@ -101,7 +108,9 @@ class JDAnalyzer:
         """Analyze candidate fit. Raises AgentError if the model call/parse fails."""
         candidate_profile = self._format_candidate_profile(candidate_data or {})
         jd = (job_description or "").strip()[:MAX_JD_CHARS] or "Job description not provided."
+        from datetime import date as _date
         user_prompt = (
+            f"TODAY'S DATE: {_date.today().isoformat()}\n\n"
             f"Job Description:\n<<<\n{jd}\n>>>\n\n"
             f"Candidate Profile:\n<<<\n{candidate_profile or 'No candidate information available.'}\n>>>"
         )
@@ -111,7 +120,7 @@ class JDAnalyzer:
             schema_name="jd_match_analysis",
             schema=JD_SCHEMA,
             model=self.model_name,
-            max_tokens=1500,
+            max_tokens=2500,
             temperature=self.temperature,
             client=self._client,
         )
@@ -123,7 +132,35 @@ class JDAnalyzer:
         sub_raw = raw.get("sub_scores") if isinstance(raw.get("sub_scores"), dict) else {}
         sub_scores = {k: clamp_score(sub_raw.get(k)) for k in JD_WEIGHTS}
         score = weighted_score(sub_scores, JD_WEIGHTS)
-        missing_must = clean_str_list(raw.get("missing_must_have"), limit=10)
+        reqs = []
+        for r in raw.get("requirements") or []:
+            if not isinstance(r, dict) or not clean_str(r.get("requirement"), ""):
+                continue
+            reqs.append({
+                "requirement": clean_str(r.get("requirement"), ""),
+                "importance": "must_have" if r.get("importance") == "must_have" else "nice_to_have",
+                "status": r.get("status") if r.get("status") in ("met", "partial", "missing") else "missing",
+                "evidence": clean_str(r.get("evidence"), ""),
+            })
+        # Years rule (no AI): if the counted experience is below a "N+ years" requirement, it cannot be "met"
+        import re as _re
+        _yrs = _re.search(r"(\d+(?:\.\d+)?)\s*(?:\+\s*)?years?", clean_str(raw.get("candidate_years_experience"), ""), _re.I)
+        if _yrs:
+            have = float(_yrs.group(1))
+            for r in reqs:
+                need = _re.search(r"(\d+(?:\.\d+)?)\s*\+?\s*(?:-\s*\d+\s*)?years?", r["requirement"], _re.I)
+                if need and r["status"] == "met" and have < float(need.group(1)):
+                    r["status"] = "partial"
+                    r["evidence"] = (r["evidence"] + f" (counted about {have:g} years, the JD asks for {need.group(1)}+)").strip()
+        # matched / missing lists come from the per-requirement verdicts, so they can never contradict each other
+        matched = [r["requirement"] for r in reqs if r["status"] == "met"]
+        partial = [r["requirement"] for r in reqs if r["status"] == "partial"]
+        missing = [r["requirement"] for r in reqs if r["status"] == "missing"]
+        missing_must = [r["requirement"] for r in reqs if r["status"] == "missing" and r["importance"] == "must_have"]
+        if not reqs:  # older-format answer: keep the previous behaviour
+            matched = clean_str_list(raw.get("matched_skills"), limit=25)
+            missing = clean_str_list(raw.get("missing_skills"), limit=25)
+            missing_must = clean_str_list(raw.get("missing_must_have"), limit=10)
         if missing_must:
             score = min(score, MUST_HAVE_CAP)
         summary = clean_str(raw.get("summary"), "No summary provided by the model.")
@@ -133,9 +170,12 @@ class JDAnalyzer:
             "summary": summary,
             "recommendation": recommendation_from_score(score),
             "sub_scores": sub_scores,
-            "matched_skills": clean_str_list(raw.get("matched_skills"), limit=25),
-            "missing_skills": clean_str_list(raw.get("missing_skills"), limit=25),
-            "missing_must_have": missing_must,
+            "matched_skills": matched[:25],
+            "partial_skills": partial[:25],
+            "missing_skills": missing[:25],
+            "missing_must_have": missing_must[:10],
+            "requirements": reqs[:30],
+            "candidate_years_experience": clean_str(raw.get("candidate_years_experience"), ""),
             "strengths": clean_str_list(raw.get("strengths"), limit=5),
             "gaps": clean_str_list(raw.get("gaps"), limit=5),
         }

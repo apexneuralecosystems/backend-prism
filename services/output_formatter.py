@@ -773,10 +773,23 @@ class OutputFormatter:
                 "Score Breakdown",
                 ", ".join(f"{k.replace('_', ' ').title()} {v}/100" for k, v in sub.items()),
             )
+        if jd_analysis.get("candidate_years_experience"):
+            kv("Experience", jd_analysis.get("candidate_years_experience"))
         if "matched_skills" in jd_analysis:
-            kv("Matched JD Skills", join_or(jd_analysis.get("matched_skills") or [], sep=", "))
+            kv("Matched JD Requirements", join_or(jd_analysis.get("matched_skills") or [], sep=", "))
+        if jd_analysis.get("partial_skills"):
+            kv("Partly Matched", join_or(jd_analysis.get("partial_skills") or [], sep=", "))
         if "missing_skills" in jd_analysis:
-            kv("Missing JD Skills", join_or(jd_analysis.get("missing_skills") or [], sep=", "))
+            kv("Missing JD Requirements", join_or(jd_analysis.get("missing_skills") or [], sep=", "))
+        reqs = jd_analysis.get("requirements") or []
+        if reqs:
+            label = {"met": "Met", "partial": "Partly met", "missing": "Missing"}
+            lines.append("")
+            lines.append("Requirement Check (with evidence from the resume)")
+            for r in reqs[:20]:
+                lines.append(f"- {label.get(r.get('status'), r.get('status'))}: {r.get('requirement')}"
+                             + (f" ({r.get('evidence')})" if r.get("evidence") else ""))
+            lines.append("")
         if "strengths" in jd_analysis:
             kv("Strengths", join_or(jd_analysis.get("strengths") or []))
         if "gaps" in jd_analysis:
