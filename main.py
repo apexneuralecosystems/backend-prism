@@ -4314,10 +4314,27 @@ async def get_applicant_full_profile(
     applied = await job_applied_collection.find_one({"job_id": job_id, "email": candidate_email})
     if not applied:
         raise HTTPException(status_code=404, detail="This candidate has not applied to this job")
-    prof = await user_data_collection.find_one({"user_email": candidate_email}) or {}
+    import re as _re
+    prof = await user_data_collection.find_one(
+        {"user_email": {"$regex": f"^{_re.escape(candidate_email)}$", "$options": "i"}}) or {}
     profile = {k: v for k, v in prof.items() if k not in _PRIVATE_PROFILE_FIELDS}
     if not prof:
         profile = _profile_from_resume(applied)
+    else:
+        # The candidate has a PRISM account but may not have filled every section (e.g. Quick Apply first,
+        # account later, or resume uploaded without editing the profile): fill only the EMPTY sections
+        # from their resume, and say so in the popup.
+        resume_view = _profile_from_resume({
+            **applied,
+            "parsed_resume_data": prof.get("parsed_resume_data") or applied.get("parsed_resume_data") or {},
+        })
+        filled = []
+        for key in ("skills", "experience", "education", "certifications", "location"):
+            if not profile.get(key) and resume_view.get(key):
+                profile[key] = resume_view[key]
+                filled.append(key)
+        if filled:
+            profile["filled_from_resume"] = filled
     profile.setdefault("name", applied.get("name", ""))
     profile.setdefault("user_email", candidate_email)
     return {
