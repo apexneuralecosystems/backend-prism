@@ -53,7 +53,8 @@ def report_ai_failure(err, where: str = "") -> None:
 
 
 def _send_alert(err: str, where: str) -> None:
-    to = os.getenv("AI_ALERT_EMAIL", "akshaay.kg@apexneural.com").strip()
+    # One or more addresses, separated by commas (e.g. "a@x.com,hr@x.com").
+    to = [e.strip() for e in os.getenv("AI_ALERT_EMAIL", "akshaay.kg@apexneural.com").split(",") if e.strip()]
     from_email = os.getenv("FROM_EMAIL")
     password = os.getenv("EMAIL_PASSWORD")
     if not to or not from_email or not password:
