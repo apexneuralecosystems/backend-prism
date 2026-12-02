@@ -165,7 +165,7 @@ def get_email_template():
         eyebrow="Demo request",
         body_html=body,
         preheader="A new PRISM platform demo request has been received.",
-        footer_note="You received this because you are on the PRISM team list for demo requests. Need help? support@apexneural.cloud",
+        footer_note="You received this because you are on the PRISM team list for demo requests.",
     )
     # The result is used with string.Template: escape any literal '$' outside our placeholders
     return html.replace("$", "$$").replace("$${", "${")
