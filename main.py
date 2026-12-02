@@ -3438,11 +3438,14 @@ async def get_payment_history(
         
         # Get all payments for this organization (including all statuses)
         # Try matching both org_email and email fields to catch all payments
+        # Only real transactions: paid purchases and credit used/returned rows (all "completed").
+        # A "created" row is a checkout the person opened but cancelled or never paid - not a payment.
         query = {
             "$or": [
                 {"org_email": org_email},
                 {"email": org_email}  # Fallback for old payment records
-            ]
+            ],
+            "status": "completed",
         }
         
         payments_cursor = payments_collection.find(query).sort("created_at", -1)  # Most recent first
