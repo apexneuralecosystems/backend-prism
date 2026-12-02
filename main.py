@@ -1332,11 +1332,10 @@ async def forgot_password(email_data: dict = Body(...)):
         email = email_data.get("email")
         user_type = email_data.get("user_type", "user")
         
-        # Check if user exists
-        user = await users_collection.find_one({
-            "email": email,
-            "user_type": user_type
-        })
+        # One email = one account (signup enforces it), so find the account by email alone:
+        # the person may have the wrong tab (Candidate/Organization) selected when they ask.
+        email = (email or "").strip()
+        user = await users_collection.find_one({"email": email}) if email else None
         
         if not user:
             # Don't reveal if user exists
@@ -1398,7 +1397,12 @@ async def reset_password(reset_data: PasswordReset):
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="User not found"
             )
-        
+
+        # Sign out every old session: whoever knew the old password must not stay logged in.
+        _u = await users_collection.find_one({"email": reset_data.email}, {"_id": 1})
+        if _u:
+            await refresh_tokens_collection.delete_many({"user_id": str(_u["_id"])})
+
         return {
             "success": True,
             "message": "Password reset successful"

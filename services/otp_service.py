@@ -54,7 +54,7 @@ async def store_otp(db, email: str, otp: str):
     except Exception as e:
         print(f"⚠️ Index creation warning (may already exist): {e}")
     
-    print(f"✅ OTP stored for {email}: {otp} (expires at {otp_doc['expires_at']})")
+    print(f"✅ OTP stored for {email} (expires at {otp_doc['expires_at']})")
     return True
 
 
@@ -62,18 +62,15 @@ async def verify_otp(db, email: str, otp: str) -> dict:
     """Verify OTP and handle attempts"""
     otp_collection = db["otps"]
     
-    print(f"🔍 Verifying OTP for {email}, OTP provided: {otp}")
+    print(f"🔍 Verifying OTP for {email}")
     
     otp_doc = await otp_collection.find_one({"email": email})
     
     if not otp_doc:
         print(f"❌ OTP not found in database for {email}")
-        # Debug: Check all OTPs in collection
-        all_otps = await otp_collection.find({}).to_list(length=10)
-        print(f"📋 Current OTPs in database: {[{'email': doc.get('email'), 'otp': doc.get('otp'), 'expires_at': doc.get('expires_at')} for doc in all_otps]}")
         return {"success": False, "message": "OTP not found or expired"}
     
-    print(f"✅ OTP document found: email={otp_doc.get('email')}, stored_otp={otp_doc.get('otp')}, expires_at={otp_doc.get('expires_at')}")
+    print(f"✅ OTP document found for {email}, expires_at={otp_doc.get('expires_at')}")
     
     # Check if expired
     if datetime.utcnow() > otp_doc["expires_at"]:
